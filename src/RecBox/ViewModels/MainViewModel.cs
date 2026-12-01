@@ -232,6 +232,13 @@ public partial class MainViewModel : ObservableObject
         _tick.Tick += (_, _) => OnTick();
 
         _updates.Configure(_settings.UpdateUrl);
+        _updates.Downloading += (version, percent) => Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            UpdateDownloading = percent >= 0;
+            if (percent < 0) return;
+            UpdateProgress = percent;
+            Say(nameof(UpdateStatus), () => Loc.F("upd_downloading", version, UpdateProgress));
+        });
         VersionText = $"RecBox {_updates.CurrentVersion}";
         if (_settings.CheckUpdatesOnStart) _ = CheckUpdatesAsync();
     }
@@ -413,6 +420,9 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _updateStatus = "";
     [ObservableProperty] private bool _updateReady;
     [ObservableProperty] private string? _updateLink;
+    /// <summary>True while an update downloads; UpdateProgress is its percent.</summary>
+    [ObservableProperty] private bool _updateDownloading;
+    [ObservableProperty] private int _updateProgress;
     [ObservableProperty] private string? _gpuNote;
     [ObservableProperty] private string? _diagnosticsStatus;
     [ObservableProperty] private string? _autoModelText;

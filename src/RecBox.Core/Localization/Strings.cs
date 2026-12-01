@@ -425,6 +425,8 @@ public static class Strings
         ("upd_latest", "You have the latest version ({0}).", "Bạn đang dùng bản mới nhất ({0})."),
         ("upd_ready", "Version {0} is ready. Restart to finish.", "Phiên bản {0} đã sẵn sàng. Khởi động lại để hoàn tất."),
         ("upd_unreachable", "Could not reach the update server. Recording still works; try again later.", "Không kết nối được máy chủ cập nhật. Vẫn ghi âm bình thường; hãy thử lại sau."),
+        ("upd_downloading", "Downloading version {0}: {1} %", "Đang tải phiên bản {0}: {1} %"),
+        ("upd_busy", "Another update is already running. Try again in a minute.", "Một lần cập nhật khác đang chạy. Hãy thử lại sau một phút."),
         ("upd_installed_only", "Updates apply to installed copies (run Setup.exe).", "Cập nhật chỉ áp dụng cho bản đã cài (chạy Setup.exe)."),
         ("upd_new_on_page", "New version {0} available. Download it from the release page.", "Có phiên bản mới {0}. Hãy tải từ trang phát hành."),
         ("upd_github_unreachable", "Could not reach GitHub. Recording still works; try again later.", "Không kết nối được GitHub. Vẫn ghi âm bình thường; hãy thử lại sau."),

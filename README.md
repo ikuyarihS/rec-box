@@ -441,6 +441,10 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.2: "Check now" pressed while the start-up check is still downloading an update waits for that check
+  instead of starting a second one (1.3.0 and 1.3.1 showed "Could not reach the update server" although the download
+  worked); a downloaded update is not checked again; another update holding the lock says so. The Updates card shows a
+  progress bar and "Downloading version X: N %" while an update downloads.
 - 1.3.1: Silence fillers ("と言いませんでした" and variants) dropped as whole lines in live text and the transcript;
   short fillers ("Thank you.", "ありがとうございました") dropped only over quiet audio; a line repeated inside 120 s of
   quiet audio is dropped even with other lines between; Japanese repeat rules count two characters as one word;

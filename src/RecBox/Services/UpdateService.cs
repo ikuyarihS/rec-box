@@ -69,8 +69,24 @@ public sealed class UpdateService
 
     private static bool IsGithub(string url) => url.Contains("github.com", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Returns a short status line for the settings page.</summary>
-    public async Task<string> CheckAndDownloadAsync()
+    private Task<string>? _running;
+
+    /// <summary>Download progress 0-100 of the update being fetched, raised on a worker thread; -1 when it ends.</summary>
+    public event Action<string, int>? Downloading;
+
+    /// <summary>
+    /// Returns a short status line for the settings page. One check at a time: "Check now" pressed while the start-up
+    /// check is still downloading waits for that check (a second Velopack run fails on its lock file, which 1.3.0
+    /// showed as "could not reach the update server"). A downloaded update is not checked again.
+    /// </summary>
+    public Task<string> CheckAndDownloadAsync()
+    {
+        if (_running is { IsCompleted: false } running) return running;
+        if (_pending is not null) return Task.FromResult(Loc.F("upd_ready", _pending.TargetFullRelease.Version));
+        return _running = CheckOnceAsync();
+    }
+
+    private async Task<string> CheckOnceAsync()
     {
         ReleasePageUrl = null;
         if (_manager is null) return Loc.T("upd_no_feed");
@@ -85,10 +101,19 @@ public sealed class UpdateService
                 return Loc.F("upd_latest", CurrentVersion);
             }
             Log.Info($"update check: {info.TargetFullRelease.Version} available, downloading");
-            await _manager.DownloadUpdatesAsync(info);
+            var version = info.TargetFullRelease.Version.ToString();
+            Downloading?.Invoke(version, 0);
+            try { await _manager.DownloadUpdatesAsync(info, p => Downloading?.Invoke(version, p)); }
+            finally { Downloading?.Invoke(version, -1); }
             _pending = info;
             Log.Info($"update {info.TargetFullRelease.Version} downloaded");
             return Loc.F("upd_ready", info.TargetFullRelease.Version);
+        }
+        catch (Velopack.Exceptions.AcquireLockFailedException ex)
+        {
+            // another RecBox (or its updater) holds Velopack's lock: not a network problem
+            Log.Warn($"update check: another update is running ({ex.Message})");
+            return Loc.T("upd_busy");
         }
         catch (Exception ex)
         {

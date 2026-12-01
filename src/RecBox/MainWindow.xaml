@@ -827,6 +827,9 @@
                                                Visibility="{Binding UpdateReady, Converter={StaticResource BoolToVis}}" />
                                 </StackPanel>
                             </Grid>
+                            <ProgressBar Margin="0,10,0,0" Height="4" Minimum="0" Maximum="100" Value="{Binding UpdateProgress}"
+                                         AutomationProperties.Name="{Binding UpdateStatus}"
+                                         Visibility="{Binding UpdateDownloading, Converter={StaticResource BoolToVis}}" />
                             <ui:HyperlinkButton Margin="0,8,0,0" Padding="0" Content="{l:T x_release_page}"
                                                 Command="{Binding OpenReleasePageCommand}"
                                                 Visibility="{Binding UpdateLink, Converter={StaticResource NullToVis}}" />
