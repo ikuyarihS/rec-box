@@ -365,7 +365,7 @@ git tag v1.2.0            # the next version: v<major>.<minor>.<patch>
 git push origin v1.2.0
 ```
 
-The workflow builds on `windows-latest` with .NET 8, downloads the previous release (so Velopack makes a delta),
+The workflow builds on `windows-latest` with .NET 11, downloads the previous release (so Velopack makes a delta),
 runs the tests, runs `build.ps1 -Version 1.2.0`, and uploads `RecBox-win-Setup.exe`, `RecBox-win-Portable.zip` and
 the update feed (`releases.win.json`, `*.nupkg`) as release `v1.2.0` with the repo's `GITHUB_TOKEN`. The version
 comes from the tag only, so there is nothing else to bump. Every running copy sees the update on its next start or
@@ -373,7 +373,7 @@ on **Check now**.
 
 ### Build locally
 
-Needs the .NET 8 SDK on Windows.
+Needs the .NET 11 SDK on Windows.
 
 ```powershell
 ./build.ps1 -Version 1.2.0
@@ -397,7 +397,7 @@ Set `RECBOX_ARTIFACTS` to put build output on another drive.
 ## Why a desktop app and not UWP
 
 RecBox records system audio with WASAPI loopback capture of the whole playback mix (NAudio's
-`WasapiLoopbackCapture`), a Win32 desktop audio API. It is therefore a regular .NET 8 WPF desktop app, styled with
+`WasapiLoopbackCapture`), a Win32 desktop audio API. It is therefore a regular .NET 11 WPF desktop app, styled with
 [WPF-UI](https://github.com/lepoco/wpfui) to look like a Windows 11 app (Mica background, Fluent controls, follows the
 light or dark system theme). A desktop app also installs from a plain Setup.exe with no Store or certificate setup.
 
@@ -441,6 +441,38 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.1: Silence fillers ("と言いませんでした" and variants) dropped as whole lines in live text and the transcript;
+  short fillers ("Thank you.", "ありがとうございました") dropped only over quiet audio; a line repeated inside 120 s of
+  quiet audio is dropped even with other lines between; Japanese repeat rules count two characters as one word;
+  silent tracks (peak at or below -70 dB) are found by level; mixed language picks the decode with the higher
+  avg_logprob per chunk (filler lines and empty time score -2.0). The full transcript skips a silent track (never
+  decoded) and drops a line repeated over quiet audio (Whisper no-speech p >= 0.5) like live text does. Auto no
+  longer runs the one-time processor speed baseline on a recording longer than 10 minutes: the card is kept and
+  the baseline waits for a short recording (the 72-minute meeting of 2026-12-01 was lost to it). The coach note
+  language defaults to Vietnamese with the Vietnamese interface (1.3.0 wrote "same as the meeting", so a
+  Japanese meeting gave a Japanese coach.md); a language you pick is kept as your default. An unknown recording
+  length never runs the processor baseline (the card is kept; session.json's length is used when no track reads).
+  The full transcript of a recording over 10 minutes, or of a mixed set, runs in 10-minute parts with a checkpoint
+  (transcript.checkpoint.json): closing RecBox while it runs asks first (Keep running: the window minimizes and
+  closes itself when the transcript is done / Stop and resume later / Cancel), and an interrupted transcript is
+  queued again at the next start and goes on from its last finished part, never from zero. Mixed language (two or
+  more languages checked, e.g. vi + ja): the full transcript cuts each part into 30 s windows, decodes every window
+  once per checked language and keeps the decode with the higher avg_logprob (LanguagePick), then the filters run.
+  To keep the cost near one decode, each part first decodes every window in the language that won most windows so
+  far; only a window scoring below -0.45 there is decoded in the other checked languages (40 windows of the
+  2026-12-01 meeting: 21 skipped the second decode, none of them would have picked the other language).
+  Live text does not double-decode (two decodes per piece would double the live GPU load): it decodes each piece
+  once within the checked set, so the per-window pick is in the full transcript only. Live text: the quiet-audio
+  rules (silence fillers, a line repeated within 120 s) now apply to live lines too (low level or Whisper's
+  no-speech p >= 0.5). Live lag: 1.3.0 skipped old speech only at 180 s behind, so the 2026-12-01 meeting drifted
+  to 115.5 s with no skip; live text now skips at 60 s behind (keeping the last 20 s), said in the status line and
+  as a note in the text. Main screen: the spoken-language dropdown is a searchable multi-select of every Whisper
+  language (native and English names, search ignores diacritics), checked ones shown as removable chips with Clear
+  all (playbook Z-13); none = Auto, one = that language, two or more = mixed; a saved "vi+en" becomes vi, en.
+  Meeting setup: a heading, goal, brief and the coach note language in view with a line saying it is saved, role,
+  style and instructions folded under "More options" (progressive disclosure), labels outside every field
+  (playbook F-4), an empty-state line for the language picker (playbook F-1). Built on .NET 11 (was .NET 8).
+  `--replay` takes `--language` (e.g. `vi,ja`) to replay a recording in a checked language set.
 - 1.3.0: Live coaching, off by default: it reads the live text and writes cues (at most one per 3 minutes, also
   as a quiet notification), answers to your brief's questions, next steps and notes in a Coach tab of the live text
   panel, saved as coach.md and coach.json with a `coach` entry in session.json. Per meeting: goal, brief (paste or

@@ -50,6 +50,8 @@ public partial class MainWindow : FluentWindow
             if (!FollowSystemTheme) return; // off-screen screenshots pick light or dark themselves
             ApplicationThemeManager.ApplySystemTheme();
             SystemThemeWatcher.Watch(this);
+            // a transcript stopped by closing RecBox goes on from its checkpoint
+            try { _vm.ResumeInterruptedTranscripts(); } catch (Exception ex) { Core.Log.Warn($"interrupted transcripts not resumed: {ex.Message}"); }
         };
         Activated += (_, _) =>
         {
@@ -133,7 +135,9 @@ public partial class MainWindow : FluentWindow
             if (!_closePending)
             {
                 _closePending = true;
-                _ = CloseWhenSavedAsync();
+                // only a transcript running (no recording to save): ask, never lose it silently
+                if (_vm.IsTranscriptRunning && !_vm.HasRecordingToSave) _ = AskBeforeClosingAsync();
+                else _ = CloseWhenSavedAsync();
             }
         }
         base.OnClosing(e);
@@ -154,7 +158,59 @@ public partial class MainWindow : FluentWindow
     }
 
     private bool _readyToClose;
+    /// <summary>
+    /// Closing while a transcript runs: Keep running (minimized, closes itself when the transcript is done), Stop and
+    /// resume later (it goes on from its checkpoint at the next start), or Cancel.
+    /// </summary>
+    private async Task AskBeforeClosingAsync()
+    {
+        Wpf.Ui.Controls.MessageBoxResult answer;
+        try
+        {
+            var box = new Wpf.Ui.Controls.MessageBox
+            {
+                Title = Core.Loc.T("close_tx_title"),
+                Content = Core.Loc.T("close_tx_body"),
+                PrimaryButtonText = Core.Loc.T("close_tx_keep"),
+                SecondaryButtonText = Core.Loc.T("close_tx_stop"),
+                CloseButtonText = Core.Loc.T("close_tx_cancel"),
+                Owner = this,
+            };
+            answer = await box.ShowDialogAsync();
+        }
+        catch (Exception ex)
+        {
+            Core.Log.Warn($"close question not shown ({ex.Message}): the transcript stops and resumes at the next start");
+            answer = Wpf.Ui.Controls.MessageBoxResult.Secondary;
+        }
+        if (answer == Wpf.Ui.Controls.MessageBoxResult.Primary)
+        {
+            Core.Log.Info("closing while a transcript runs: kept running minimized, closes when it is done");
+            WindowState = WindowState.Minimized;
+            // the window may be opened again while it runs: pressing X there asks again (a newer answer wins)
+            _closePending = false;
+            var wait = ++_keepRunningWait;
+            while (_vm.IsTranscriptRunning) await _vm.TranscriptsIdle;
+            if (wait != _keepRunningWait || _readyToClose) return;
+            // the window was opened again or a new recording started meanwhile: stay
+            if (_vm.HasWorkToFinish || WindowState != WindowState.Minimized) return;
+            _readyToClose = true;
+            _ = Dispatcher.BeginInvoke(new Action(Close));
+            return;
+        }
+        if (answer == Wpf.Ui.Controls.MessageBoxResult.Secondary)
+        {
+            Core.Log.Info("closing while a transcript runs: stopped, resumes at the next start");
+            await CloseWhenSavedAsync();
+            return;
+        }
+        // Cancel: an earlier "Keep running" no longer closes the window when the transcript is done
+        ++_keepRunningWait;
+        _closePending = false;
+    }
+
     private bool _closePending;
+    private int _keepRunningWait;
 
     private async Task CloseWhenSavedAsync()
     {

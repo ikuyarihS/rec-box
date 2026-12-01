@@ -376,15 +376,67 @@ public static class TranscriptFilter
 
     private static readonly string[] BadFolded = Bad.Select(Fold).ToArray();
 
-    /// <summary>Whole lines that are an outro on their own ("Bye-bye!"); inside a longer line they are kept.</summary>
-    private static readonly string[] BadWhole = { "bye bye", "bye bye bye", "hen gap lai", "hen gap lai cac ban" };
+    /// <summary>
+    /// Whole lines that are an outro or a silence filler on their own ("Bye-bye!"; "と言いませんでした", which large-v3
+    /// wrote 8 times into the silences of the 2026-12-01 Kanagawa meeting); inside a longer line they are kept.
+    /// </summary>
+    private static readonly string[] BadWhole =
+    {
+        "bye bye", "bye bye bye", "hen gap lai", "hen gap lai cac ban",
+        "と言いませんでした", "言いませんでした", "とは言いませんでした",
+    };
+
+    private static readonly string[] BadWholeFolded = BadWhole.Select(Words).ToArray();
+
+    /// <summary>
+    /// Short lines Whisper writes into silence ("Thank you.", "ありがとうございました"), also said for real in a meeting:
+    /// dropped only when the audio around them was quiet (no speech found, low level, or Whisper's no-speech p >= 0.5).
+    /// </summary>
+    private static readonly string[] QuietFillers =
+    {
+        "thank you", "thank you very much", "thanks", "you", "bye", "cam on", "cam on cac ban", "xin cam on", "cam on ban",
+        "ありがとうございました", "ありがとうございます", "どうもありがとうございました", "はい", "うん", "おやすみなさい",
+    };
+
+    private static readonly string[] QuietFillersFolded = QuietFillers.Select(Words).ToArray();
+
+    /// <summary>Folded text with punctuation removed and spaces collapsed: what whole-line lists compare.</summary>
+    private static string Words(string text) => Regex.Replace(Fold(text), @"[\W_]+", " ").Trim();
+
+    /// <summary>
+    /// Whisper's no-speech probability at or above which a filler line counts as quiet for <see cref="QuietFiller"/>,
+    /// when Whisper was also unsure of the words (avg_logprob at or below <see cref="QuietFillerLogprob"/>).
+    /// </summary>
+    public const double QuietNoSpeech = 0.5;
+    /// <summary>A filler line at or below this avg_logprob with no-speech p >= <see cref="QuietNoSpeech"/> is dropped.</summary>
+    public const double QuietFillerLogprob = -0.5;
+    /// <summary>
+    /// No-speech p at or above which a filler line is dropped however sure Whisper was of its words (the silence
+    /// "Thank you." comes out sure, near 0.7); a real reply with speech under it stays below (0.55 measured for "はい").
+    /// </summary>
+    public const double SilentNoSpeech = 0.65;
+
+    /// <summary>
+    /// A whole-line filler is dropped only when its audio was quiet: <paramref name="quiet"/> (no speech found by the
+    /// detector or a low level, known to the caller), no-speech p >= <see cref="SilentNoSpeech"/>, or no-speech
+    /// p >= <see cref="QuietNoSpeech"/> with a low avg_logprob. A loud, sure "はい" / "thanks" / "うん" is a real reply.
+    /// </summary>
+    public static bool QuietFillerDropped(string text, double noSpeech, double avgLogprob, bool quiet = false) =>
+        QuietFiller(text) && (quiet || noSpeech >= SilentNoSpeech || (noSpeech >= QuietNoSpeech && avgLogprob <= QuietFillerLogprob));
 
     public static bool Hallucinated(string text)
     {
         var t = Fold(text);
         if (BadFolded.Any(b => t.Contains(b, StringComparison.Ordinal))) return true;
         var whole = Regex.Replace(t, @"[\W_]+", " ").Trim();
-        return BadWhole.Contains(whole);
+        return BadWholeFolded.Contains(whole);
+    }
+
+    /// <summary>True when the whole line is a filler Whisper writes into silence (see <see cref="QuietFillers"/>).</summary>
+    public static bool QuietFiller(string text)
+    {
+        var whole = Words(text.Replace("[?]", " "));
+        return whole.Length > 0 && QuietFillersFolded.Contains(whole);
     }
 
     /// <summary>Whisper's own markers ("[Inaudible]", "(water splashes)", "[Metak]", "*music*", "♪"): never words anyone said.</summary>
@@ -452,12 +504,14 @@ public static class TranscriptFilter
     }
 
     /// <summary>One decoded segment through every filter: null when dropped, else the piece (tagged low when unsure).</summary>
-    public static Piece? Filter(WorkerSegment s, IReadOnlyCollection<string> allowed)
+    /// <param name="quiet">The caller measured this segment's audio as quiet (see <see cref="TrackLevel.IsQuiet"/>).</param>
+    public static Piece? Filter(WorkerSegment s, IReadOnlyCollection<string> allowed, bool quiet = false)
     {
         var raw = InlineTag.Replace(s.Text ?? "", " ");
         raw = Regex.Replace(raw, @"\s{2,}", " ").Trim();
         var t = CollapseLoops(raw);
         if (t.Length == 0 || IsTagOnly(t) || Hallucinated(t)) return null;
+        if (QuietFillerDropped(t, s.NoSpeech, s.AvgLogprob, quiet)) return null;
         var gate = Gate(s.NoSpeech, s.AvgLogprob);
         if (gate == Confidence.Drop) return null;
         if (allowed.Count > 0 && !ScriptOk(t, allowed)) return null;
@@ -534,17 +588,41 @@ public static class TranscriptFilter
         private readonly Dictionary<string, int> _count = new();
         private readonly Dictionary<string, double> _at = new();
 
-        public bool IsRepeat(string text, double atSeconds = double.NaN)
+        /// <summary>While the audio is quiet, a line already said (kept or dropped) within this many seconds is a filler loop.</summary>
+        public const double QuietWindowSeconds = 120;
+
+        private readonly Dictionary<string, List<double>> _times = new();
+
+        /// <summary>
+        /// True when the line is the model looping (drop it). <paramref name="quiet"/>: the audio of this line was quiet
+        /// (no speech found by the detector, low level, or Whisper's no-speech p >= 0.5); then a known silence filler
+        /// is dropped, and so is any line said before within <see cref="QuietWindowSeconds"/>, even with other lines
+        /// between (the 8 x "と言いませんでした" of the 2026-12-01 meeting were not in a row).
+        /// </summary>
+        public bool IsRepeat(string text, double atSeconds = double.NaN, bool quiet = false)
         {
             var key = Key(text.Replace("[?]", ""));
             if (key.Length == 0) return false;
-            var words = key.Split(' ').Length;
+            var words = Units(key);
             var repeat = _last.Count > 0 && _last[^1] == key && (words >= 4 || (_last.Count > 1 && _last[^2] == key));
             var n = _count.GetValueOrDefault(key);
             if (words >= 4 && n >= MaxSameLine) repeat = true;
             if (words >= 4 && !double.IsNaN(atSeconds) && _at.TryGetValue(key, out var prev) && atSeconds - prev <= WithinSeconds) repeat = true;
+            if (quiet)
+            {
+                if (QuietFiller(text)) repeat = true;
+                if (double.IsNaN(atSeconds) ? _last.Contains(key)
+                    : _times.TryGetValue(key, out var ts) && ts.Any(x => atSeconds - x >= 0 && atSeconds - x <= QuietWindowSeconds))
+                    repeat = true;
+            }
             _last.Add(key);
             if (_last.Count > 2) _last.RemoveAt(0);
+            if (!double.IsNaN(atSeconds))
+            {
+                if (!_times.TryGetValue(key, out var list)) _times[key] = list = new List<double>();
+                list.Add(atSeconds);
+                list.RemoveAll(x => atSeconds - x > QuietWindowSeconds);
+            }
             if (!repeat)
             {
                 _count[key] = n + 1;
@@ -554,8 +632,27 @@ public static class TranscriptFilter
         }
     }
 
-    /// <summary>Drops the lines <see cref="RepeatGuard"/> calls a loop, per speaker.</summary>
-    public static List<T> DropRepeats<T>(IReadOnlyList<T> lines, Func<T, string> text, Func<T, string> speaker, Func<T, double>? at = null)
+    /// <summary>
+    /// Length of a key in words; Chinese, Japanese and Korean write no spaces, so there every two characters count as
+    /// one word (before 1.3.1 a Japanese sentence was always "1 word" and the 4+ word rules never caught it).
+    /// </summary>
+    public static int Units(string key)
+    {
+        var n = 0;
+        foreach (var w in key.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cj = w.Count(IsCjk);
+            n += cj == 0 ? 1 : Math.Max(1, (cj + 1) / 2);
+        }
+        return n;
+    }
+
+    private static bool IsCjk(char c) =>
+        c is >= '぀' and <= 'ヿ' or >= '㐀' and <= '䶿' or >= '一' and <= '鿿' or >= '가' and <= '힯';
+
+    /// <summary>Drops the lines <see cref="RepeatGuard"/> calls a loop, per speaker; <paramref name="quiet"/> marks lines of quiet audio.</summary>
+    public static List<T> DropRepeats<T>(IReadOnlyList<T> lines, Func<T, string> text, Func<T, string> speaker, Func<T, double>? at = null,
+        Func<T, bool>? quiet = null)
     {
         var guards = new Dictionary<string, RepeatGuard>();
         var result = new List<T>();
@@ -563,7 +660,7 @@ public static class TranscriptFilter
         {
             var s = speaker(l);
             if (!guards.TryGetValue(s, out var g)) guards[s] = g = new RepeatGuard();
-            if (!g.IsRepeat(text(l), at is null ? double.NaN : at(l))) result.Add(l);
+            if (!g.IsRepeat(text(l), at is null ? double.NaN : at(l), quiet: quiet is not null && quiet(l))) result.Add(l);
         }
         return result;
     }
@@ -852,8 +949,13 @@ public static class CatchUp
     public const double MergeLagSeconds = 8;
     public const double MergeMaxSeconds = 28;
     public const double MergeGapSeconds = 1.5;
-    public const double SkipLagSeconds = 180;
-    public const double KeepSeconds = 60;
+    /// <summary>
+    /// Live text this far behind skips the older speech (said on screen and as a note in the text), keeping the last
+    /// <see cref="KeepSeconds"/>. 1.3.0 waited for 180 s, so the 2026-12-01 meeting drifted to 115.5 s behind without
+    /// one skip: text 2 minutes late is no help in a meeting, the full transcript after Stop has every word.
+    /// </summary>
+    public const double SkipLagSeconds = 60;
+    public const double KeepSeconds = 20;
 
     public static string LagText(double lagSeconds) =>
         lagSeconds < 1.5 ? Loc.T("lag_live") : Loc.F("lag_behind", Math.Round(lagSeconds).ToString("0", CultureInfo.InvariantCulture));
@@ -1097,6 +1199,184 @@ public static class SileroModel
             await src.CopyToAsync(dst, ct);
         File.Move(tmp, Path, overwrite: true);
         Log.Info($"Silero saved to {Path} ({new FileInfo(Path).Length} bytes)");
+    }
+}
+
+/// <summary>
+/// Level of a track or a piece of audio. A track at or below <see cref="SilentPeakDb"/> holds nothing to transcribe
+/// (the 2026-12-01 room meeting's speaker.wav: -180 dB for 72 minutes) and is skipped, never decoded.
+/// </summary>
+public static class TrackLevel
+{
+    /// <summary>Peak at or below this is a silent track (digital silence or only the converter's noise floor).</summary>
+    public const double SilentPeakDb = -70;
+    /// <summary>RMS below this is quiet audio, where only fillers come out of Whisper.</summary>
+    public const double QuietRmsDb = -50;
+    /// <summary>What an all-zero signal measures.</summary>
+    public const double FloorDb = -180;
+
+    public static double PeakDb(ReadOnlySpan<float> samples)
+    {
+        var m = 0f;
+        foreach (var s in samples)
+        {
+            if (float.IsNaN(s)) continue;
+            var a = Math.Abs(s);
+            if (a > m) m = a;
+        }
+        return m <= 0 ? FloorDb : Math.Max(FloorDb, 20 * Math.Log10(m));
+    }
+
+    public static double RmsDb(ReadOnlySpan<float> samples)
+    {
+        double sum = 0;
+        var n = 0;
+        foreach (var s in samples)
+        {
+            if (float.IsNaN(s)) continue;
+            sum += (double)s * s;
+            n++;
+        }
+        return n == 0 || sum <= 0 ? FloorDb : Math.Max(FloorDb, 10 * Math.Log10(sum / n));
+    }
+
+    /// <summary>True when the track holds no sound worth decoding (empty, or a peak at or below <see cref="SilentPeakDb"/>).</summary>
+    public static bool IsSilent(ReadOnlySpan<float> samples) => samples.Length == 0 || PeakDb(samples) <= SilentPeakDb;
+
+    /// <summary>
+    /// True when a WAV file holds no sample above <see cref="SilentPeakDb"/> (read in blocks, stops at the first loud one).
+    /// A missing or unreadable file is not called silent.
+    /// </summary>
+    public static bool FileIsSilent(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            using var r = new NAudio.Wave.WaveFileReader(path);
+            var sp = NAudio.Wave.WaveExtensionMethods.ToSampleProvider(r);
+            var buf = new float[65536];
+            int n;
+            while ((n = sp.Read(buf, 0, buf.Length)) > 0)
+                if (PeakDb(buf.AsSpan(0, n)) > SilentPeakDb) return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Quiet audio for the filler rules: the speech detector found no speech, or the level is below <see cref="QuietRmsDb"/>.</summary>
+    public static bool IsQuiet(double rmsDb, bool speechFound) => !speechFound || rmsDb < QuietRmsDb;
+}
+
+/// <summary>
+/// Mixed language ("vi,ja"): one chunk decoded once per allowed language, the decode with the higher score kept.
+/// Score = duration-weighted mean avg_logprob, where a segment the filters drop (a filler line, a wrong script,
+/// a confidence drop) counts as <see cref="DroppedLogprob"/>: an invented "subscribe to the channel" in Vietnamese
+/// never beats real Japanese, however sure the model was of it. Equal scores keep the earlier language.
+/// </summary>
+public static class LanguagePick
+{
+    public const double DroppedLogprob = -2.0;
+
+    /// <summary>
+    /// A decode scoring at least this is kept without decoding its window in the other checked languages. Measured on 40
+    /// windows of the 2026-12-01 vi/ja meeting decoded in both: ja first, 21 of 40 windows skip vi and none of them would
+    /// have picked vi; the first wrong skip appears at -0.6.
+    /// </summary>
+    public const double SureLogprob = -0.45;
+
+    /// <summary>True when the decode of one window is good enough that the other languages are not tried.</summary>
+    /// A decode with no segment is never sure: the other languages are tried (cheap on silence, the speech detector
+    /// leaves nothing to decode).
+    public static bool Sure(Candidate c) => Score(c, out _, out _) >= SureLogprob;
+
+    /// <summary>The checked languages, the one picked most often so far first (ties: checked order).</summary>
+    public static IReadOnlyList<string> Order(IReadOnlyList<string> set, IEnumerable<string> picked)
+    {
+        var wins = picked.GroupBy(x => x).ToDictionary(g => g.Key, g => g.Count());
+        return set.Select((l, i) => (l, i)).OrderByDescending(x => wins.GetValueOrDefault(x.l)).ThenBy(x => x.i).Select(x => x.l).ToList();
+    }
+
+    /// <param name="ChunkSeconds">Length of the decoded chunk (segments start at 0) when known; 0 = the span all decodes cover.</param>
+    public sealed record Candidate(string Language, IReadOnlyList<WorkerSegment> Segments, double ChunkSeconds = 0);
+
+    /// <param name="Kept">The segments of the picked decode that passed the filters, in order.</param>
+    /// <param name="Pieces">Their filtered text.</param>
+    public sealed record Pick(string Language, double Score, IReadOnlyList<WorkerSegment> Kept, IReadOnlyList<Piece> Pieces,
+        IReadOnlyList<(string Language, double Score)> Scores);
+
+    /// <summary>
+    /// The score of one decode (negative infinity when it holds no segment) and what of it the filters keep. Chunk time
+    /// the decode leaves without a segment (inside <paramref name="spanStart"/>..<paramref name="spanEnd"/>, else its
+    /// chunk or its own extent) counts as <see cref="DroppedLogprob"/>: one sure 0.6 s "はい" never beats 30 s of real speech.
+    /// </summary>
+    public static double Score(Candidate c, out List<WorkerSegment> kept, out List<Piece> pieces,
+        double spanStart = double.NaN, double spanEnd = double.NaN)
+    {
+        kept = new List<WorkerSegment>();
+        pieces = new List<Piece>();
+        if (c.Segments.Count == 0) return double.NegativeInfinity;
+        var allowed = new[] { c.Language };
+        double sum = 0, total = 0;
+        foreach (var s in c.Segments)
+        {
+            var d = Math.Max(0.01, s.End - s.Start);
+            var p = TranscriptFilter.Filter(s, allowed);
+            total += d;
+            if (p is null) { sum += d * DroppedLogprob; continue; }
+            kept.Add(s);
+            pieces.Add(p);
+            sum += d * s.AvgLogprob;
+        }
+        var (s0, s1) = Extent(new[] { c }, spanStart, spanEnd);
+        var gap = Math.Max(0, s1 - s0 - Covered(c.Segments, s0, s1));
+        sum += gap * DroppedLogprob;
+        total += gap;
+        return sum / total;
+    }
+
+    private static double Lo(double a, double b) => double.IsNaN(a) ? b : Math.Min(a, b);
+    private static double Hi(double a, double b) => double.IsNaN(a) ? b : Math.Max(a, b);
+
+    /// <summary>The time span the decodes cover together: every segment, and 0..ChunkSeconds when a chunk length is given.</summary>
+    private static (double Start, double End) Extent(IEnumerable<Candidate> candidates, double start, double end)
+    {
+        foreach (var c in candidates)
+        {
+            if (c.ChunkSeconds > 0) { start = Lo(start, 0); end = Hi(end, c.ChunkSeconds); }
+            foreach (var s in c.Segments) { start = Lo(start, s.Start); end = Hi(end, s.End); }
+        }
+        return (double.IsNaN(start) ? 0 : start, double.IsNaN(end) ? 0 : end);
+    }
+
+    /// <summary>Seconds of start..end inside at least one segment (overlaps counted once).</summary>
+    private static double Covered(IEnumerable<WorkerSegment> segments, double start, double end)
+    {
+        double covered = 0, reach = start;
+        foreach (var s in segments.OrderBy(x => x.Start))
+        {
+            var a = Math.Max(Math.Max(s.Start, start), reach);
+            var b = Math.Min(s.End, end);
+            if (b > a) { covered += b - a; reach = b; }
+        }
+        return covered;
+    }
+
+    public static Pick Best(IReadOnlyList<Candidate> candidates)
+    {
+        if (candidates.Count == 0) throw new ArgumentException("no language to pick from", nameof(candidates));
+        Pick? best = null;
+        var scores = new List<(string Language, double Score)>();
+        var (s0, s1) = Extent(candidates, double.NaN, double.NaN);
+        foreach (var c in candidates)
+        {
+            var sc = Score(c, out var kept, out var pieces, s0, s1);
+            scores.Add((c.Language, sc));
+            if (best is null || sc > best.Score) best = new Pick(c.Language, sc, kept, pieces, scores);
+        }
+        return best! with { Scores = scores };
     }
 }
 

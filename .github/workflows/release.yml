@@ -1,6 +1,6 @@
 # Publishes a RecBox release when a version tag is pushed:
 #   git tag v1.2.0 && git push origin v1.2.0
-# Builds on Windows with .NET 8, packs Setup.exe + Portable.zip + the update feed with Velopack,
+# Builds on Windows with .NET 11, packs Setup.exe + Portable.zip + the update feed with Velopack,
 # and uploads them as a GitHub release. Installed and portable copies update from these releases.
 name: release
 
@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Version from the tag
         shell: pwsh

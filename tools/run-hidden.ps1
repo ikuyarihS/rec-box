@@ -1,7 +1,12 @@
 # Runs a program on a separate, invisible Windows desktop and waits for it.
 # Any window it opens (by design or by mistake) is never seen on the owner's desktop,
 # never in Alt-Tab or the taskbar. Use for EVERY launch of RecBox.exe during tests or gates.
-# Usage: powershell -NoProfile -File tools/run-hidden.ps1 -Exe <path> [-ArgLine "<args>"] [-TimeoutSec 300]
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-hidden.ps1 -Exe <path> [-ArgLine "<args>"] [-TimeoutSec 300]
+#
+# The program and every process it starts (workers, speech detector, AI tools) run in one job object:
+# on timeout, or when this script ends for any reason, the whole tree is ended (only what this script
+# started, never other processes). Run a long job (a full replay) with this script itself detached.
+# A crash exit code (0xC0000005, 0xC000026B ...) is reported as exit=<n> (0x<hex>), never as a script error.
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [string] $ArgLine = "",
@@ -20,6 +25,24 @@ public static class HiddenDesktop {
     }
     [StructLayout(LayoutKind.Sequential)]
     public struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BASIC_LIMIT {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong a, b, c, d, e, f; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct EXTENDED_LIMIT {
+        public BASIC_LIMIT Basic; public IO_COUNTERS Io;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BASIC_ACCOUNTING {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr CreateDesktop(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr h);
@@ -30,31 +53,78 @@ public static class HiddenDesktop {
     [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll")] public static extern bool TerminateProcess(IntPtr h, uint code);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] public static extern uint ResumeThread(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObject(IntPtr sa, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr job, int cls, ref EXTENDED_LIMIT info, uint len);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool QueryInformationJobObject(IntPtr job, int cls, out BASIC_ACCOUNTING info, uint len, IntPtr ret);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr p);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint code);
+
+    /// <summary>A job that ends every process in it when its last handle closes (this script ending, even killed).</summary>
+    public static IntPtr KillOnCloseJob() {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return job;
+        var info = new EXTENDED_LIMIT();
+        info.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT)))) { CloseHandle(job); return IntPtr.Zero; }
+        return job;
+    }
+    public static uint Active(IntPtr job) {
+        BASIC_ACCOUNTING a;
+        return QueryInformationJobObject(job, 1, out a, (uint)Marshal.SizeOf(typeof(BASIC_ACCOUNTING)), IntPtr.Zero) ? a.ActiveProcesses : 0;
+    }
+    /// <summary>A process exit code as the signed value Windows exit codes carry (0xC0000005 -> -1073741819), never an overflow.</summary>
+    public static int Signed(uint code) { return unchecked((int)code); }
 }
 "@
+
 $name = "recbox-test-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 $desk = [HiddenDesktop]::CreateDesktop($name, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0x10000000, [IntPtr]::Zero)
-if ($desk -eq [IntPtr]::Zero) { throw "CreateDesktop failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+if ($desk -eq [IntPtr]::Zero) {
+    throw "CreateDesktop failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+}
+$job = [IntPtr]::Zero
+$code = 1
 try {
+    $job = [HiddenDesktop]::KillOnCloseJob()
     $si = New-Object HiddenDesktop+STARTUPINFO
     $si.cb = [Runtime.InteropServices.Marshal]::SizeOf($si)
     $si.lpDesktop = $name
     $pi = New-Object HiddenDesktop+PROCESS_INFORMATION
     $cmd = "`"$Exe`" $ArgLine"
-    if (-not [HiddenDesktop]::CreateProcess([NullString]::Value, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false, 0x08000000, [IntPtr]::Zero, [NullString]::Value, [ref]$si, [ref]$pi)) {
+    # CREATE_NO_WINDOW | CREATE_SUSPENDED: it joins the job before it can start a child.
+    if (-not [HiddenDesktop]::CreateProcess([NullString]::Value, $cmd, [IntPtr]::Zero, [IntPtr]::Zero, $false, 0x08000004, [IntPtr]::Zero, [NullString]::Value, [ref]$si, [ref]$pi)) {
         throw "CreateProcess failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
+    $inJob = $job -ne [IntPtr]::Zero -and [HiddenDesktop]::AssignProcessToJobObject($job, $pi.hProcess)
+    if (-not $inJob) { Write-Output "warning: no job object, a timeout ends only pid=$($pi.dwProcessId), not its children" }
+    [void][HiddenDesktop]::ResumeThread($pi.hThread)
     Write-Output "started pid=$($pi.dwProcessId) on hidden desktop $name"
-    if ([HiddenDesktop]::WaitForSingleObject($pi.hProcess, [uint32]($TimeoutSec * 1000)) -ne 0) {
-        [void][HiddenDesktop]::TerminateProcess($pi.hProcess, 1)
-        Write-Output "timeout after ${TimeoutSec}s - terminated pid=$($pi.dwProcessId)"
+    $ms = [Math]::Min([int64]$TimeoutSec * 1000, [int64]4294967294)
+    if ($ms -lt 0) { $ms = 0 }
+    if ([HiddenDesktop]::WaitForSingleObject($pi.hProcess, [uint32]$ms) -ne 0) {
+        if ($inJob) { [void][HiddenDesktop]::TerminateJobObject($job, 1) } else { [void][HiddenDesktop]::TerminateProcess($pi.hProcess, 1) }
+        [void][HiddenDesktop]::WaitForSingleObject($pi.hProcess, 5000)
+        Write-Output "timeout after ${TimeoutSec}s - terminated pid=$($pi.dwProcessId) and its child processes"
         $code = 1
     } else {
-        $c = [uint32]0; [void][HiddenDesktop]::GetExitCodeProcess($pi.hProcess, [ref]$c); $code = [int]$c
-        Write-Output "exit=$code"
+        $c = [uint32]0; [void][HiddenDesktop]::GetExitCodeProcess($pi.hProcess, [ref]$c)
+        $code = [HiddenDesktop]::Signed($c)
+        Write-Output ("exit={0} (0x{1:X8})" -f $code, $c)
+        if ($inJob) {
+            $left = [HiddenDesktop]::Active($job)
+            if ($left -gt 0) {
+                [void][HiddenDesktop]::TerminateJobObject($job, 1)
+                Write-Output "ended $left leftover child process(es) of pid=$($pi.dwProcessId)"
+            }
+        }
     }
     [void][HiddenDesktop]::CloseHandle($pi.hThread); [void][HiddenDesktop]::CloseHandle($pi.hProcess)
-    exit $code
 } finally {
+    if ($job -ne [IntPtr]::Zero) { [void][HiddenDesktop]::CloseHandle($job) }
     [void][HiddenDesktop]::CloseDesktop($desk)
 }
+exit $code

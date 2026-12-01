@@ -158,6 +158,11 @@ public sealed class CoachSettings
     public string Style { get; set; } = "balanced";
     public string Instructions { get; set; } = "";
     public string OutputLanguage { get; set; } = "same";
+    /// <summary>
+    /// The user picked <see cref="OutputLanguage"/> himself. Until then a Vietnamese interface writes the coach notes in
+    /// Vietnamese (1.3.0 kept "same as the meeting", so a Japanese meeting gave a Japanese coach.md).
+    /// </summary>
+    public bool OutputLanguageChosen { get; set; }
     /// <summary>Capture the shared screen of the meeting window when it changes (the kit's slide-cap), saved in slides\.</summary>
     public bool CaptureSlides { get; set; }
     /// <summary>Part of the meeting window's title, e.g. "Meet", "Zoom", "Teams".</summary>

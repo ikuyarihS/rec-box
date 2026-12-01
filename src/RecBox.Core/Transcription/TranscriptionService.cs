@@ -343,7 +343,7 @@ public static class ModelPicker
     /// processor once, so GpuSpeed has the baseline to compare against.
     /// </summary>
     public static ModelChoice Plan(AppSettings settings, HardwareProfile hw, TranscriptionUse use, Func<WhisperModelInfo, bool>? present = null,
-        string? language = null)
+        string? language = null, double audioSeconds = 0)
     {
         present ??= m => m.IsPresent;
         language ??= settings.Language;
@@ -370,7 +370,7 @@ public static class ModelPicker
             }
         }
 
-        if (use == TranscriptionUse.File && choice.Gpu && GpuSpeed.NeedsCpuBaseline(settings, choice.Model.Key))
+        if (use == TranscriptionUse.File && choice.Gpu && GpuSpeed.NeedsCpuBaseline(settings, choice.Model.Key) && GpuSpeed.BaselineFits(audioSeconds))
             choice = choice with
             {
                 Gpu = false,
@@ -395,6 +395,19 @@ public static class GpuSpeed
     /// True when the graphics card has a measured speed for this model but the processor has none: without that
     /// baseline "slower than the processor" can never be decided, so the next full transcript runs on the processor once.
     /// </summary>
+    /// <summary>
+    /// The processor baseline runs only on a recording up to this long (1.3.1): the 72-minute meeting of 2026-12-01 ran
+    /// on 13 processor threads for the baseline and was lost when the window closed. Longer ones stay on the card; the
+    /// baseline waits for a short recording.
+    /// </summary>
+    public const double CpuBaselineMaxSeconds = 600;
+
+    /// <summary>
+    /// True when a recording of this length may run the processor baseline. A length of 0 (unknown) never does:
+    /// an unread length must not send a 72-minute meeting to the processor.
+    /// </summary>
+    public static bool BaselineFits(double audioSeconds) => audioSeconds > 0 && audioSeconds <= CpuBaselineMaxSeconds;
+
     public static bool NeedsCpuBaseline(AppSettings settings, string model) =>
         settings.Speeds.ContainsKey($"gpu:{model}") && !settings.Speeds.ContainsKey($"cpu:{model}");
 
@@ -453,13 +466,14 @@ public static class TranscriptionService
     /// </summary>
     /// <param name="language">The language chosen at Stop (the live screen's picker, or what live text detected); null: Settings.</param>
     public static async Task<TranscriptInfo> TranscribeSessionAsync(string dir, SessionManifest manifest, AppSettings settings,
-        IProgress<string>? progress, CancellationToken ct, WorkerRunner? runner = null, HardwareProfile? hardware = null, string? language = null)
+        IProgress<string>? progress, CancellationToken ct, WorkerRunner? runner = null, HardwareProfile? hardware = null, string? language = null,
+        double? partSeconds = null)
     {
         runner ??= WorkerRunner.Default;
         hardware ??= HardwareProbe.Measure();
         var setting = string.IsNullOrWhiteSpace(settings.Language) ? Languages.Auto : settings.Language;
         var spec = string.IsNullOrWhiteSpace(language) ? setting : language!;
-        var choice = ModelPicker.Plan(settings, hardware, TranscriptionUse.File, language: spec);
+        var choice = ModelPicker.Plan(settings, hardware, TranscriptionUse.File, language: spec, audioSeconds: AudioSeconds(dir, manifest));
         var model = choice.Model;
         Log.Info($"session {manifest.Id}: model choice: {choice.Reason} | {hardware.Describe()} | language {spec} (setting {setting})");
         var info = new TranscriptInfo
@@ -493,14 +507,30 @@ public static class TranscriptionService
         var temp = new List<string>();
         var output = Path.Combine(dir, "transcript.worker-tmp.json");
         temp.Add(output);
+        // cut audio a killed or crashed earlier run left behind (its finally never ran): the checkpoint holds what it did
+        foreach (var stale in Directory.EnumerateFiles(dir, "*.whisper-tmp.wav"))
+        {
+            try { File.Delete(stale); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
         try
         {
             var inputs = new List<string>();
             var speakers = new List<string>();
             var names = new List<string>();
+            // a silent track (peak at or below -70 dB: the room meeting's speaker.wav at -180 dB) is never decoded,
+            // unless every track is silent (then the filters decide)
+            var silent = manifest.Sources.Where(t => TrackLevel.FileIsSilent(Path.Combine(dir, t.SpeechFile ?? t.File))).ToList();
+            if (silent.Count == manifest.Sources.Count) silent.Clear();
             foreach (var track in manifest.Sources)
             {
                 ct.ThrowIfCancellationRequested();
+                if (silent.Contains(track))
+                {
+                    Log.Info($"session {manifest.Id}: {track.Kind} track is silent (peak <= {TrackLevel.SilentPeakDb} dB), skipped");
+                    continue;
+                }
                 var input = track.SpeechFile is not null ? Path.Combine(dir, track.SpeechFile) : null;
                 if (input is null || !File.Exists(input))
                 {
@@ -526,42 +556,187 @@ public static class TranscriptionService
             WorkerRequest Request(bool useGpu) => new(model.Path, inputs, output, useGpu,
                 spec, settings.WhisperTranslates, choice.Threads, vad);
 
-            var outcome = await runner.RunAsync(Request(gpu), trackProgress, ct);
-            if (gpu && !outcome.Ok && outcome.ExitCode != WorkerExit.NoMemory)
+            // one worker run; a failed graphics card is retried once on the processor, which then runs the rest
+            async Task<WorkerOutcome> Run(Func<bool, WorkerRequest> make, IProgress<int>? prog)
             {
-                Log.Warn($"session {manifest.Id}: GPU attempt failed ({outcome.Reason}); retrying once on the CPU");
-                info.GpuFailed = true;
-                info.RuntimeNote = Loc.F("gpu_tx_failed", outcome.Reason);
-                progress?.Report(Loc.T("tx_gpu_failed"));
-                outcome = await runner.RunAsync(Request(false), trackProgress, ct);
-            }
-            else if (gpu && outcome.Ok && outcome.Result!.Runtime is { } loaded && loaded != nameof(RuntimeLibrary.Vulkan))
-            {
-                Log.Warn($"session {manifest.Id}: Vulkan did not load, whisper used {loaded}");
-                info.GpuFailed = true;
-                info.RuntimeNote = Loc.F("gpu_tx_unavailable", loaded);
+                var o = await runner.RunAsync(make(gpu), prog, ct);
+                if (gpu && !o.Ok && o.ExitCode != WorkerExit.NoMemory)
+                {
+                    Log.Warn($"session {manifest.Id}: GPU attempt failed ({o.Reason}); retrying once on the CPU");
+                    info.GpuFailed = true;
+                    info.RuntimeNote = Loc.F("gpu_tx_failed", o.Reason);
+                    progress?.Report(Loc.T("tx_gpu_failed"));
+                    gpu = false;
+                    o = await runner.RunAsync(make(false), prog, ct);
+                }
+                else if (gpu && o.Ok && o.Result!.Runtime is { } loaded && loaded != nameof(RuntimeLibrary.Vulkan))
+                {
+                    Log.Warn($"session {manifest.Id}: Vulkan did not load, whisper used {loaded}");
+                    info.GpuFailed = true;
+                    info.RuntimeNote = Loc.F("gpu_tx_unavailable", loaded);
+                }
+                return o;
             }
 
-            if (!outcome.Ok)
+            static IEnumerable<WorkerSegment> Shift(IEnumerable<WorkerSegment>? segs, double by)
+            {
+                foreach (var s in segs ?? Enumerable.Empty<WorkerSegment>())
+                {
+                    s.Start += by;
+                    s.End += by;
+                    yield return s;
+                }
+            }
+
+            // a piece of a track for one run; length unknown: the whole track
+            string Piece(TranscriptParts.Part p, int window, double start, double seconds)
+            {
+                if (seconds <= 0 && start <= 0) return inputs[p.Track];
+                var f = Path.Combine(dir, $"part-{p.Track}-{p.Index}{(window > 0 ? $"-{window}" : "")}.whisper-tmp.wav");
+                TranscriptParts.Cut(inputs[p.Track], start, seconds, f);
+                temp.Add(f);
+                return f;
+            }
+
+            var partLength = partSeconds ?? TranscriptParts.PartSeconds;
+
+            // long recording or mixed set: parts with a checkpoint (resumed after a close, never from zero); a mixed set
+            // decodes each 30 s window once per language and keeps the higher avg_logprob (LanguagePick)
+            async Task<(WorkerOutcome? Failed, WorkerOutcome? Last, WorkerResult? Result)> RunPartsAsync(List<TranscriptParts.Part> plan)
+            {
+                var set = TranscriptParts.MixedSet(spec);
+                var cp = TranscriptCheckpoint.Load(dir, model.Key, spec, inputs.Count, partLength)
+                         ?? new TranscriptCheckpoint { Model = model.Key, Language = spec, Tracks = inputs.Count, PartSeconds = partLength };
+                var already = plan.Count(p => cp.Done.ContainsKey(TranscriptCheckpoint.Key(p.Track, p.Index)));
+                if (already > 0)
+                {
+                    Log.Info($"session {manifest.Id}: resuming the transcript, {already} of {plan.Count} part(s) already done");
+                    progress?.Report(Loc.F("tx_resumed", already, plan.Count));
+                }
+                WorkerOutcome? last = null;
+                for (var i = 0; i < plan.Count; i++)
+                {
+                    var p = plan[i];
+                    var key = TranscriptCheckpoint.Key(p.Track, p.Index);
+                    if (cp.Done.ContainsKey(key)) continue;
+                    ct.ThrowIfCancellationRequested();
+                    progress?.Report(Loc.F("tx_part", i + 1, plan.Count));
+                    var segs = new List<WorkerSegment>();
+                    if (set is null)
+                    {
+                        var file = Piece(p, 0, p.Start, p.Seconds);
+                        var lang = cp.Detected ?? spec;
+                        var o = await Run(g => new WorkerRequest(model.Path, new[] { file }, output, g, lang, settings.WhisperTranslates, choice.Threads, vad), null);
+                        if (!o.Ok) return (o, null, null);
+                        last = o;
+                        if (Languages.IsAuto(spec) && cp.Detected is null && o.Result!.Language is { Length: > 0 } det && !Languages.IsAuto(det))
+                            cp.Detected = det;
+                        segs.AddRange(Shift(o.Result!.Tracks.FirstOrDefault(), p.Start));
+                    }
+                    else
+                    {
+                        var windows = TranscriptParts.Windows(p);
+                        var files = windows.Select((w, k) => Piece(p, k + 1, p.Start + w.Start, w.Seconds)).ToList();
+                        // every window in the language that won most windows so far; only a window that decode is not
+                        // sure of (LanguagePick.Sure) is decoded in the other checked languages too, so a meeting held
+                        // mostly in one language costs about one decode, not one per checked language
+                        var order = LanguagePick.Order(set, cp.Picked.Values);
+                        var candidates = windows.Select(_ => new List<LanguagePick.Candidate>()).ToList();
+                        var todo = Enumerable.Range(0, windows.Count).ToList();
+                        foreach (var lang in order)
+                        {
+                            if (todo.Count == 0) break;
+                            var o = await Run(g => new WorkerRequest(model.Path, todo.Select(k => files[k]).ToList(), output, g, lang, settings.WhisperTranslates, choice.Threads, vad), null);
+                            if (!o.Ok) return (o, null, null);
+                            last = o;
+                            for (var j = 0; j < todo.Count; j++)
+                            {
+                                var k = todo[j];
+                                candidates[k].Add(new LanguagePick.Candidate(lang,
+                                    j < o.Result!.Tracks.Count ? o.Result.Tracks[j] : new List<WorkerSegment>(), windows[k].Seconds));
+                            }
+                            if (lang == order[0]) todo = todo.Where(k => !LanguagePick.Sure(candidates[k][0])).ToList();
+                        }
+                        Log.Info($"session {manifest.Id}: part {i + 1}: {windows.Count} window(s) in {order[0]}, " +
+                                 $"{candidates.Count(c => c.Count > 1)} decoded again in {string.Join("+", order.Skip(1))}");
+                        for (var k = 0; k < windows.Count; k++)
+                        {
+                            var pick = LanguagePick.Best(candidates[k]);
+                            cp.Picked[$"{key}:{k}"] = pick.Language;
+                            segs.AddRange(Shift(pick.Kept, p.Start + windows[k].Start));
+                        }
+                    }
+                    if (last?.Result is { } lr)
+                    {
+                        cp.Runtime = lr.Runtime;
+                        cp.Device = lr.Device;
+                    }
+                    cp.Done[key] = segs;
+                    cp.Save(dir);
+                    // the part is in the checkpoint: its cut audio is not needed again (a 72 min mixed run kept ~150 MB)
+                    var stem = $"part-{p.Track}-{p.Index}";
+                    foreach (var f in temp.Where(t => Path.GetFileName(t) is var n && (n == stem + ".whisper-tmp.wav" || n.StartsWith(stem + "-"))).ToList())
+                    {
+                        try { File.Delete(f); temp.Remove(f); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                if (set is not null)
+                    Log.Info($"session {manifest.Id}: mixed {spec}: {cp.Picked.Count} window(s), kept " +
+                             string.Join(", ", cp.Picked.Values.GroupBy(v => v).Select(g => $"{g.Key} {g.Count()}")));
+                var tracks = Enumerable.Range(0, inputs.Count)
+                    .Select(t => plan.Where(p => p.Track == t).OrderBy(p => p.Index)
+                        .SelectMany(p => cp.Done.TryGetValue(TranscriptCheckpoint.Key(p.Track, p.Index), out var s) ? s : new List<WorkerSegment>())
+                        .ToList())
+                    .ToList();
+                var merged = new WorkerResult
+                {
+                    Ok = true,
+                    Runtime = last?.Result?.Runtime ?? cp.Runtime,
+                    Device = last?.Result?.Device ?? cp.Device,
+                    Language = set is not null ? spec : cp.Detected ?? last?.Result?.Language,
+                    Tracks = tracks,
+                };
+                return (null, last, merged);
+            }
+
+            var parts = TranscriptParts.Plan(inputs.Select(TranscriptParts.Seconds).ToList(), spec, partLength);
+            WorkerOutcome? failed = null, lastRun = null;
+            WorkerResult? decoded = null;
+            if (parts is null)
+            {
+                var o = await Run(Request, trackProgress);
+                if (o.Ok)
+                {
+                    lastRun = o;
+                    decoded = o.Result!;
+                }
+                else failed = o;
+            }
+            else (failed, lastRun, decoded) = await RunPartsAsync(parts);
+
+            if (failed is not null)
             {
                 info.Status = "failed";
-                info.ExitCode = outcome.ExitCode;
-                info.Runtime = outcome.Result?.Runtime;
-                info.Error = outcome.Reason;
-                Log.Warn($"session {manifest.Id}: transcription failed: {outcome.Reason}");
+                info.ExitCode = failed.ExitCode;
+                info.Runtime = failed.Result?.Runtime;
+                info.Error = failed.Reason;
+                Log.Warn($"session {manifest.Id}: transcription failed: {failed.Reason}");
             }
             else
             {
-                var result = outcome.Result!;
+                var result = decoded!;
                 info.Runtime = result.Runtime;
                 info.Device = result.Device;
-                info.ExitCode = outcome.ExitCode;
+                info.ExitCode = lastRun?.ExitCode ?? 0;
                 if (result.Language is { Length: > 0 } decodedIn) info.Language = decodedIn;
                 lines.AddRange(Clean(result.Tracks, speakers, info.Language ?? spec, out var dropped));
                 Log.Info($"session {manifest.Id}: filters: {lines.Count} line(s) kept, {dropped} dropped (noise, low confidence, other script, repeats), " +
                          $"{lines.Count(l => l.Echo)} mic line(s) tagged echo");
                 info.Files = WriteTranscriptFiles(dir, manifest, info, lines);
                 info.Status = "done";
+                TranscriptCheckpoint.Delete(dir);
                 info.Seconds = Math.Round(sw.Elapsed.TotalSeconds, 1);
                 Log.Info($"session {manifest.Id}: transcription end, {model.Key} on {info.Runtime}: {lines.Count} lines in {info.Seconds} s");
             }
@@ -607,6 +782,27 @@ public static class TranscriptionService
     /// "interrupted" with the reason, so the folder never claims a transcript is on its way.
     /// </summary>
     public static bool MarkInterrupted(string dir, string reason) => MarkPending(dir, "interrupted", reason);
+
+    /// <summary>
+    /// The recordings under <paramref name="root"/> whose transcript was interrupted (RecBox closed while it ran):
+    /// at start they are queued again and resume from their checkpoint (<see cref="TranscriptCheckpoint"/>).
+    /// </summary>
+    public static List<string> InterruptedSessions(string root)
+    {
+        var list = new List<string>();
+        try
+        {
+            if (!Directory.Exists(root)) return list;
+            foreach (var d in Directory.EnumerateDirectories(root))
+                if (File.Exists(Path.Combine(d, "session.json")) && SessionManifest.Load(d)?.Transcript is { Status: "interrupted" })
+                    list.Add(d);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"interrupted transcripts not looked for in {root}: {ex.Message}");
+        }
+        return list;
+    }
 
     /// <summary>A transcript job that threw before it wrote its own status: "pending" becomes "failed".</summary>
     public static bool MarkFailed(string dir, string reason) => MarkPending(dir, "failed", reason);
@@ -678,6 +874,7 @@ public static class TranscriptionService
     public static List<TranscriptLine> Clean(IReadOnlyList<List<WorkerSegment>> tracks, IReadOnlyList<string> speakers, string language, out int dropped)
     {
         var lines = new List<TranscriptLine>();
+        var quiet = new HashSet<TranscriptLine>(ReferenceEqualityComparer.Instance);
         var total = 0;
         for (var t = 0; t < tracks.Count && t < speakers.Count; t++)
         {
@@ -688,17 +885,45 @@ public static class TranscriptionService
                 if (TranscriptFilter.Filter(seg, allowed) is not { } piece) continue;
                 var text = TranscriptFilter.Join(new[] { piece });
                 if (TranscriptFilter.IsNoise(text.Replace("[?]", "").Trim())) continue;
-                lines.Add(new TranscriptLine(TimeSpan.FromSeconds(seg.Start), TimeSpan.FromSeconds(Math.Max(seg.Start, seg.End)), speakers[t], text));
+                var line = new TranscriptLine(TimeSpan.FromSeconds(seg.Start), TimeSpan.FromSeconds(Math.Max(seg.Start, seg.End)), speakers[t], text);
+                lines.Add(line);
+                if (seg.NoSpeech >= TranscriptFilter.QuietNoSpeech) quiet.Add(line);
             }
         }
         lines.Sort((a, b) => a.Start.CompareTo(b.Start));
         lines = TranscriptFilter.CollapseLineRuns(lines, l => l.Text, l => l.Speaker);
-        lines = TranscriptFilter.DropRepeats(lines, l => l.Text, l => l.Speaker, l => l.Start.TotalSeconds);
+        // the live text's repeat rule, with quiet audio marked: a line said again over quiet audio within 120 s is a filler loop
+        lines = TranscriptFilter.DropRepeats(lines, l => l.Text, l => l.Speaker, l => l.Start.TotalSeconds, l => quiet.Contains(l));
         var remote = lines.Where(l => l.Speaker != "You").Select(l => new TimedText(l.Start.TotalSeconds, l.End.TotalSeconds, l.Text)).ToList();
         lines = lines.Select(l => l.Speaker == "You" && EchoTag.Check(new TimedText(l.Start.TotalSeconds, l.End.TotalSeconds, l.Text), remote)
             ? l with { Echo = true } : l).ToList();
         dropped = total - lines.Count;
         return lines;
+    }
+
+    /// <summary>Length of the longest track in seconds, 0 when no track can be read.</summary>
+    internal static double AudioSeconds(string dir, SessionManifest manifest)
+    {
+        double max = 0;
+        foreach (var t in manifest.Sources)
+            foreach (var f in new[] { t.SpeechFile, t.File })
+            {
+                if (string.IsNullOrEmpty(f)) continue;
+                var p = Path.Combine(dir, f);
+                if (!File.Exists(p)) continue;
+                try
+                {
+                    using var r = new NAudio.Wave.WaveFileReader(p);
+                    max = Math.Max(max, r.TotalTime.TotalSeconds);
+                    break;
+                }
+                catch
+                {
+                    // not a readable WAV: try the next file
+                }
+            }
+        // no track readable: the length session.json recorded (0 only when that is missing too)
+        return max > 0 ? max : Math.Max(0, manifest.DurationSeconds);
     }
 
     private static string Stamp(TimeSpan t) => t.ToString(t.TotalHours >= 1 ? @"h\:mm\:ss" : @"mm\:ss", CultureInfo.InvariantCulture);

@@ -17,7 +17,8 @@ namespace RecBox;
 /// speaker_16k.wav into live text at recording pace, exactly as the capture taps would, then runs the transcript
 /// after Stop, the same code paths the app uses. Writes live-transcript.txt/.json, transcript.md/.srt and
 /// replay.json (model, device, lag) into the folder. Run it on a COPY of a recording.
-/// Usage: RecBox.exe --replay &lt;copy dir&gt; [--profile pc|cpu] [--speed 1] [--no-post] [--post-only]
+/// Usage: RecBox.exe --replay &lt;copy dir&gt; [--profile pc|cpu] [--speed 1] [--language auto|vi|vi,ja] [--no-post] [--post-only]
+/// --language: the checked spoken languages, as the main screen saves them (two or more = mixed mode).
 /// --profile cpu: the hardware Auto sees on a low-end laptop (4 cores, 8 GB, no usable graphics card).
 /// </summary>
 public static class Replay
@@ -49,7 +50,7 @@ public static class Replay
         _out = new StreamWriter(Path.Combine(dir, $"replay-{profile}.log"), append: true, new UTF8Encoding(false));
         try
         {
-            return RunAsync(dir, profile, speed, liveOn, post).GetAwaiter().GetResult();
+            return RunAsync(dir, profile, speed, liveOn, post, Opt("--language", Languages.Auto)).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -71,14 +72,14 @@ public static class Replay
         return new HardwareProfile(8 * gb, Math.Min(real.FreeRam > 0 ? real.FreeRam : 5 * gb, 5 * gb), 4, 8, real.Avx2, null, false);
     }
 
-    private static async Task<int> RunAsync(string dir, string profile, double speed, bool liveOn, bool post)
+    private static async Task<int> RunAsync(string dir, string profile, double speed, bool liveOn, bool post, string spoken)
     {
         var manifest = SessionManifest.Load(dir) ?? throw new InvalidOperationException($"no session.json in {dir}");
         var hw = Hardware(profile);
-        var settings = new AppSettings { WhisperModel = "auto", UseGpu = profile != "cpu", Language = Languages.Auto, TranscribeEnabled = true };
+        var settings = new AppSettings { WhisperModel = "auto", UseGpu = profile != "cpu", Language = spoken, TranscribeEnabled = true };
         Say($"replay of {manifest.Id} ({manifest.DurationSeconds:0} s), profile {profile}, speed {speed}x | {hw.Describe()}");
-        var stats = new Dictionary<string, object?> { ["profile"] = profile, ["speed"] = speed, ["hardware"] = hw.Describe() };
-        var language = Languages.Auto;
+        var stats = new Dictionary<string, object?> { ["profile"] = profile, ["speed"] = speed, ["hardware"] = hw.Describe(), ["languageSetting"] = spoken };
+        var language = settings.Language;
         // --post-only keeps the earlier live numbers of this folder and decodes in the language the live text locked
         var statsPath = Path.Combine(dir, $"replay-{profile}.json");
         if (!liveOn && File.Exists(statsPath))

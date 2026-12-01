@@ -87,6 +87,15 @@ public sealed class AppSettings
         Coach ??= new Coaching.CoachSettings();
         if (Coach.Provider == Coaching.CoachProviderKind.Anthropic) changed = true;
         Coach.Migrate();
+        // 1.3.1: the language picker is a set of checked languages; the 1.3.0 pair "vi+en" is the set vi, en
+        if (Language is { } spoken && spoken.Contains('+'))
+        {
+            Language = Transcription.LanguageCatalog.ToSpec(Transcription.LanguageCatalog.FromSpec(spoken));
+            changed = true;
+        }
+        // a default, not a migration: derived again on every load until the user picks one, so no rewrite is needed
+        if (!Coach.OutputLanguageChosen && Coach.OutputLanguage is "same" or "" && EffectiveUiLanguage() == "vi")
+            Coach.OutputLanguage = "vi";
         if (Mode == TranscribeMode.TranslateToEnglish || LiveTranslate)
         {
             if (string.IsNullOrEmpty(TranslateTo)) TranslateTo = "en";
@@ -107,6 +116,11 @@ public sealed class AppSettings
         }
         return changed;
     }
+
+    /// <summary>The interface language in use: the saved choice, else the Windows display language (vi or en).</summary>
+    public string EffectiveUiLanguage() =>
+        UiLanguage is { Length: > 0 } u ? u
+        : System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "vi" ? "vi" : "en";
 
     public AppSettings Clone()
     {

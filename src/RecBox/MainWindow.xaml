@@ -342,9 +342,55 @@
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_spoken}" Style="{StaticResource Body}" FontWeight="SemiBold" />
-                                    <ComboBox Margin="0,8,0,0" ItemsSource="{Binding Languages}" SelectedItem="{Binding SelectedLanguage}"
-                                              DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_spoken}"
-                                              ToolTip="{l:T x_spoken_tip}" />
+                                    <!-- searchable multi-select (playbook Z-13): checked languages as removable chips with one Clear all;
+                                         none = Auto, one = fixed, two or more = mixed set -->
+                                    <ItemsControl Margin="0,8,0,0" ItemsSource="{Binding CheckedLanguages}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Margin="0,0,6,6" Padding="10,2,2,2" CornerRadius="12" BorderThickness="1"
+                                                        Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                                                        <ui:Button Margin="4,0,0,0" Padding="6,4" Appearance="Transparent" MinWidth="0"
+                                                                   Command="{Binding DataContext.RemoveLanguageCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                   CommandParameter="{Binding}" ToolTip="{l:T x_lang_remove}"
+                                                                   AutomationProperties.Name="{l:T x_lang_remove}">
+                                                            <ui:SymbolIcon Symbol="Dismiss16" />
+                                                        </ui:Button>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <!-- empty state (playbook F-1): what none checked means -->
+                                    <TextBlock Text="{l:T x_lang_none}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"
+                                               Visibility="{Binding NoLanguageChecked, Converter={StaticResource BoolToVis}}" />
+                                    <ui:HyperlinkButton Padding="0" Margin="0,0,0,4" Content="{l:T x_lang_clear}" Command="{Binding ClearLanguagesCommand}"
+                                                        Visibility="{Binding NoLanguageChecked, Converter={StaticResource InvBoolToVis}}" />
+                                    <ui:TextBox Margin="0,4,0,0" Text="{Binding LanguageSearch, UpdateSourceTrigger=PropertyChanged}"
+                                                PlaceholderText="{l:T x_lang_search_ph}" AutomationProperties.Name="{l:T x_spoken}"
+                                                ToolTip="{l:T x_spoken_tip}" />
+                                    <Border Margin="0,6,0,0" BorderThickness="1" CornerRadius="6"
+                                            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                                        <ScrollViewer MaxHeight="180" VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl Margin="8,4" ItemsSource="{Binding LanguageChecksView}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" MinHeight="32" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Border>
+                                    <TextBlock Text="{l:T x_lang_no_match}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                               Visibility="{Binding NoLanguageMatches, Converter={StaticResource BoolToVis}}" />
+                                    <TextBlock Text="{l:T x_lang_hint}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
                                     <TextBlock Text="{Binding LanguagePickedText}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Grid>
@@ -415,15 +461,12 @@
                                     Background="{DynamicResource ControlFillColorSecondaryBrush}"
                                     Visibility="{Binding CoachSetupOpen, Converter={StaticResource BoolToVis}}">
                                 <StackPanel>
+                                    <TextBlock Text="{l:T x_setup_meeting}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,0,0,8" />
                                     <TextBlock Text="{l:T x_goal}" Style="{StaticResource Body}" />
                                     <ui:TextBox Margin="0,4,0,0" Text="{Binding CoachGoal, UpdateSourceTrigger=LostFocus}"
                                                 PlaceholderText="{l:T x_goal_ph}"
                                                 AutomationProperties.Name="{l:T x_goal}" />
-                                    <TextBlock Text="{l:T x_role}" Style="{StaticResource Body}" Margin="0,10,0,0" />
-                                    <ui:TextBox Margin="0,4,0,0" Text="{Binding CoachRole, UpdateSourceTrigger=LostFocus}"
-                                                PlaceholderText="{l:T x_role_ph}"
-                                                AutomationProperties.Name="{l:T x_role}" />
-                                    <Grid Margin="0,10,0,0">
+                                    <Grid Margin="0,12,0,0">
                                         <TextBlock Text="{l:T x_brief}" Style="{StaticResource Body}" VerticalAlignment="Bottom" Margin="0,0,90,0" TextWrapping="Wrap" />
                                         <ui:HyperlinkButton HorizontalAlignment="Right" Padding="4,0" Content="{l:T x_load_file}"
                                                             Command="{Binding LoadBriefFileCommand}" />
@@ -433,15 +476,25 @@
                                                 VerticalScrollBarVisibility="Auto"
                                                 PlaceholderText="{l:T x_brief_ph}"
                                                 AutomationProperties.Name="{l:T x_brief_name}" />
-                                    <TextBlock Text="{l:T x_style}" Style="{StaticResource Body}" Margin="0,10,0,0" />
-                                    <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachStyleOptions}" SelectedItem="{Binding CoachStyle}"
-                                              DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_style_name}" />
-                                    <ui:TextBox Margin="0,6,0,0" Text="{Binding CoachInstructions, UpdateSourceTrigger=LostFocus}"
-                                                PlaceholderText="{l:T x_instr_ph}"
-                                                AutomationProperties.Name="{l:T x_instr_name}" />
-                                    <TextBlock Text="{l:T x_coach_writes}" Style="{StaticResource Body}" Margin="0,10,0,0" />
+                                    <TextBlock Text="{l:T x_coach_writes}" Style="{StaticResource Body}" Margin="0,12,0,0" />
                                     <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachLanguageOptions}" SelectedItem="{Binding CoachLanguage}"
                                               DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_coach_lang_name}" />
+                                    <TextBlock Text="{l:T x_coach_writes_sub}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                    <!-- progressive disclosure: goal, brief and note language stay in view, the rest folds (labels outside fields, playbook F-4) -->
+                                    <Expander Margin="0,12,0,0" Header="{l:T x_more_setup}" IsExpanded="False">
+                                        <StackPanel Margin="0,8,0,0">
+                                            <TextBlock Text="{l:T x_role}" Style="{StaticResource Body}" />
+                                            <ui:TextBox Margin="0,4,0,0" Text="{Binding CoachRole, UpdateSourceTrigger=LostFocus}"
+                                                        PlaceholderText="{l:T x_role_ph}"
+                                                        AutomationProperties.Name="{l:T x_role}" />
+                                            <TextBlock Text="{l:T x_style}" Style="{StaticResource Body}" Margin="0,12,0,0" />
+                                            <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachStyleOptions}" SelectedItem="{Binding CoachStyle}"
+                                                      DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_style_name}" />
+                                            <ui:TextBox Margin="0,8,0,0" Text="{Binding CoachInstructions, UpdateSourceTrigger=LostFocus}"
+                                                        PlaceholderText="{l:T x_instr_ph}"
+                                                        AutomationProperties.Name="{l:T x_instr_name}" />
+                                        </StackPanel>
+                                    </Expander>
 
                                     <Separator Margin="0,12" Opacity="0.6" />
                                     <TextBlock Text="{l:T x_ai}" Style="{StaticResource Body}" />

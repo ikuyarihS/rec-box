@@ -451,7 +451,7 @@ public sealed class WorkerAndLogTests : IDisposable
         var runs = new List<bool>();
         for (var run = 0; run < 4 && slow.UseGpu; run++)
         {
-            var plan = ModelPicker.Plan(slow, Gtx860M, TranscriptionUse.File, _ => true);
+            var plan = ModelPicker.Plan(slow, Gtx860M, TranscriptionUse.File, _ => true, audioSeconds: 60);
             runs.Add(plan.Gpu);
             if (GpuSpeed.Record(slow, plan.Gpu ? "Vulkan" : "Cpu", plan.Model.Key, 60, plan.Gpu ? 120 : 30) is not null) slow.UseGpu = false;
         }
@@ -462,12 +462,12 @@ public sealed class WorkerAndLogTests : IDisposable
         var fastRuns = new List<bool>();
         for (var run = 0; run < 4; run++)
         {
-            var plan = ModelPicker.Plan(fast, Gtx860M, TranscriptionUse.File, _ => true);
+            var plan = ModelPicker.Plan(fast, Gtx860M, TranscriptionUse.File, _ => true, audioSeconds: 60);
             fastRuns.Add(plan.Gpu);
             Assert.Null(GpuSpeed.Record(fast, plan.Gpu ? "Vulkan" : "Cpu", plan.Model.Key, 60, plan.Gpu ? 15 : 30));
         }
         Assert.Equal(new[] { true, false, true, true }, fastRuns);
-        Assert.Contains("measuring it once", ModelPicker.Plan(new AppSettings { UseGpu = true, Speeds = { ["gpu:large-v3-turbo"] = 1 } }, Gtx860M, TranscriptionUse.File, _ => true).Reason);
+        Assert.Contains("measuring it once", ModelPicker.Plan(new AppSettings { UseGpu = true, Speeds = { ["gpu:large-v3-turbo"] = 1 } }, Gtx860M, TranscriptionUse.File, _ => true, audioSeconds: 60).Reason);
         Assert.True(ModelPicker.Plan(new AppSettings { UseGpu = true, Speeds = { ["gpu:large-v3-turbo"] = 1 } }, Gtx860M, TranscriptionUse.Live, _ => true).Gpu);
     }
 
@@ -828,11 +828,16 @@ public sealed class WorkerAndLogTests : IDisposable
         var merged = CatchUp.Merge(batch);
         Assert.Equal(15, merged.Start.TotalSeconds, 2);
         Assert.Equal(29, merged.End.TotalSeconds, 2);
-        // over 3 minutes behind: older speech skipped, the last minute kept
-        pending = new List<SpeechChunk> { C(10, 20), C(30, 40), C(250, 255), C(260, 262) };
+        // over a minute behind (1.3.1; 1.3.0 waited 3 minutes): older speech skipped, the last 20 s kept
+        pending = new List<SpeechChunk> { C(10, 20), C(30, 40), C(250, 255), C(285, 288) };
         (batch, skipped) = CatchUp.Take(pending, TimeSpan.FromSeconds(300));
-        Assert.Equal(2, skipped.Count);
-        Assert.Equal(250, batch[0].Start.TotalSeconds, 2);
+        Assert.Equal(3, skipped.Count);
+        Assert.Equal(285, batch[0].Start.TotalSeconds, 2);
+        // the 2026-12-01 meeting: 115.5 s behind is now caught up, never left to drift
+        pending = new List<SpeechChunk> { C(10, 15), C(100, 105) };
+        (batch, skipped) = CatchUp.Take(pending, TimeSpan.FromSeconds(115.5));
+        Assert.Single(skipped);
+        Assert.Equal(100, batch[0].Start.TotalSeconds, 2);
         Assert.Equal("Live", LivePolicy.LagText(0.4));
         Assert.Equal("~3 s behind", LivePolicy.LagText(3.2));
     }
@@ -971,7 +976,130 @@ public sealed class WorkerAndLogTests : IDisposable
             Id = id,
             Sources = { new SourceTrack { Kind = "mic", File = "mic.wav", SpeechFile = "mic_16k.wav" } },
             Transcript = new TranscriptInfo { Status = "pending" },
+            DurationSeconds = 60,
         }.Save(dir);
         return dir;
+    }
+
+    /// <summary>A real 16 kHz speech copy: a soft tone (never silent), <paramref name="seconds"/> long.</summary>
+    private static void Tone(string path, double seconds)
+    {
+        using var w = new NAudio.Wave.WaveFileWriter(path, new NAudio.Wave.WaveFormat(16000, 16, 1));
+        var n = (int)(seconds * 16000);
+        for (var i = 0; i < n; i++) w.WriteSample(0.1f * MathF.Sin(i * 0.2f));
+    }
+
+    /// <summary>A fake worker whose one line names the piece it was given ("speech of part-0-2 here").</summary>
+    private static ProcessStartInfo PartResult(WorkerRequest r)
+    {
+        var name = Path.GetFileName(r.Inputs[0]).Split('.')[0];
+        return new("cmd.exe", "/c echo {\"ok\":true,\"runtime\":\"Cpu\",\"tracks\":[[{\"start\":1,\"end\":3,\"text\":\" speech of " + name + " here\"}]]}> \"" + r.Output + "\"");
+    }
+
+    [Fact]
+    public async Task InterruptedTranscript_ResumesFromItsCheckpoint_NotFromZero()
+    {
+        var dir = Session("resume");
+        Tone(Path.Combine(dir, "mic_16k.wav"), 25);
+        var settings = Settings(useGpu: false);
+        var n = 0;
+        var crashing = new WorkerRunner { Launch = r => Interlocked.Increment(ref n) == 3 ? Crash(AccessViolation) : PartResult(r) };
+        var first = await TranscriptionService.TranscribeSessionAsync(dir, SessionManifest.Load(dir)!, settings, null, CancellationToken.None, crashing,
+            partSeconds: 10).WaitAsync(Wait);
+        Assert.Equal("failed", first.Status);
+        Assert.Equal(3, n);
+        Assert.True(File.Exists(Path.Combine(dir, TranscriptCheckpoint.FileName)));
+
+        // RecBox closed while it ran: interrupted, found at the next start
+        var m = SessionManifest.Load(dir)!;
+        m.Transcript!.Status = "interrupted";
+        m.Save(dir);
+        Assert.Contains(dir, TranscriptionService.InterruptedSessions(Path.Combine(_home, "sessions")));
+
+        var requests = new List<WorkerRequest>();
+        var working = new WorkerRunner { Launch = r => { lock (requests) requests.Add(r); return PartResult(r); } };
+        var second = await TranscriptionService.TranscribeSessionAsync(dir, SessionManifest.Load(dir)!, settings, null, CancellationToken.None, working,
+            partSeconds: 10).WaitAsync(Wait);
+        Assert.Equal("done", second.Status);
+        var only = Assert.Single(requests); // parts 1 and 2 came from the checkpoint
+        Assert.EndsWith("part-0-2.whisper-tmp.wav", only.Inputs[0]);
+        var md = File.ReadAllText(Path.Combine(dir, "transcript.md"));
+        foreach (var piece in new[] { "part-0-0", "part-0-1", "part-0-2" }) Assert.Contains(piece, md);
+        Assert.False(File.Exists(Path.Combine(dir, TranscriptCheckpoint.FileName)));
+        Assert.DoesNotContain(dir, TranscriptionService.InterruptedSessions(Path.Combine(_home, "sessions")));
+    }
+
+    [Fact]
+    public async Task MixedSet_DecodesEachWindowInEachLanguage_KeepsTheBetterOne()
+    {
+        var dir = Session("mixed");
+        Tone(Path.Combine(dir, "mic_16k.wav"), 25);
+        var requests = new List<WorkerRequest>();
+        var runner = new WorkerRunner
+        {
+            Launch = r =>
+            {
+                lock (requests) requests.Add(r);
+                return r.Language == "ja"
+                    ? new ProcessStartInfo("cmd.exe", "/c echo {\"ok\":true,\"runtime\":\"Cpu\",\"tracks\":[[{\"start\":1,\"end\":20,\"text\":\" the real words of the meeting\"}]]}> \"" + r.Output + "\"")
+                    : new ProcessStartInfo("cmd.exe", "/c echo {\"ok\":true,\"runtime\":\"Cpu\",\"tracks\":[[]]}> \"" + r.Output + "\"");
+            },
+        };
+        var info = await TranscriptionService.TranscribeSessionAsync(dir, SessionManifest.Load(dir)!, Settings(useGpu: false), null, CancellationToken.None, runner,
+            language: "vi,ja").WaitAsync(Wait);
+        Assert.Equal("done", info.Status);
+        Assert.Equal(new[] { "vi", "ja" }, requests.Select(r => r.Language).ToArray());
+        Assert.Contains("the real words of the meeting", File.ReadAllText(Path.Combine(dir, "transcript.md")));
+    }
+
+    [Fact]
+    public async Task Parts_CutAudioOfADonePartIsDeletedBeforeTheNextPart()
+    {
+        var dir = Session("parts-temp");
+        Tone(Path.Combine(dir, "mic_16k.wav"), 25);
+        // left by a run that was killed (no finally): swept at the start
+        File.WriteAllText(Path.Combine(dir, "part-0-7-3.whisper-tmp.wav"), "stale");
+        var leftovers = new List<int>();
+        var runner = new WorkerRunner
+        {
+            Launch = r =>
+            {
+                // when a part runs, no cut audio of an earlier part is still on disk
+                var first = Path.GetFileName(r.Inputs[0]);
+                var index = int.Parse(first.Split('-')[2].Split('.')[0]);
+                lock (leftovers)
+                    leftovers.Add(Directory.GetFiles(dir, "part-*.whisper-tmp.wav").Count(f =>
+                        int.Parse(Path.GetFileName(f).Split('-')[2].Split('.')[0]) < index));
+                return new ProcessStartInfo("cmd.exe", "/c echo {\"ok\":true,\"runtime\":\"Cpu\",\"tracks\":[[{\"start\":0,\"end\":9,\"text\":\" xin chao moi nguoi hom nay\",\"avgLogprob\":-0.2}]]}> \"" + r.Output + "\"");
+            },
+        };
+        var info = await TranscriptionService.TranscribeSessionAsync(dir, SessionManifest.Load(dir)!, Settings(useGpu: false), null, CancellationToken.None, runner,
+            language: "vi", partSeconds: 10).WaitAsync(Wait);
+        Assert.Equal("done", info.Status);
+        Assert.Equal(3, leftovers.Count);
+        Assert.All(leftovers, n => Assert.Equal(0, n));
+        Assert.Empty(Directory.GetFiles(dir, "*.whisper-tmp.wav"));
+        Assert.False(File.Exists(Path.Combine(dir, "part-0-7-3.whisper-tmp.wav")));
+    }
+
+    [Fact]
+    public async Task MixedSet_SureFirstDecode_NoSecondLanguage()
+    {
+        var dir = Session("mixed-sure");
+        Tone(Path.Combine(dir, "mic_16k.wav"), 25);
+        var requests = new List<WorkerRequest>();
+        var runner = new WorkerRunner
+        {
+            Launch = r =>
+            {
+                lock (requests) requests.Add(r);
+                return new ProcessStartInfo("cmd.exe", "/c echo {\"ok\":true,\"runtime\":\"Cpu\",\"tracks\":[[{\"start\":0,\"end\":25,\"text\":\" xin chao moi nguoi hom nay\",\"avgLogprob\":-0.2}]]}> \"" + r.Output + "\"");
+            },
+        };
+        var info = await TranscriptionService.TranscribeSessionAsync(dir, SessionManifest.Load(dir)!, Settings(useGpu: false), null, CancellationToken.None, runner,
+            language: "vi,ja").WaitAsync(Wait);
+        Assert.Equal("done", info.Status);
+        // the vi decode of the only window is sure (avg_logprob -0.2 over the whole window): ja is never run
+        Assert.Equal(new[] { "vi" }, requests.Select(r => r.Language).ToArray());
     }
 }

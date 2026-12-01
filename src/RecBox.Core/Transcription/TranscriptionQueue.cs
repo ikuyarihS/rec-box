@@ -24,6 +24,12 @@ public sealed class TranscriptionQueue
         get { lock (_gate) return _pending.Count; }
     }
 
+    /// <summary>Ends when every job queued so far has ended (it never faults).</summary>
+    public Task Idle
+    {
+        get { lock (_gate) return _tail; }
+    }
+
     /// <summary>
     /// Queues the transcript of <paramref name="dir"/> behind the ones already queued and returns without
     /// waiting for it. The returned Task ends when this job has ended (tests and logs only; it never faults).

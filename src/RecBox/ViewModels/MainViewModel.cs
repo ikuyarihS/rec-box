@@ -39,6 +39,28 @@ public sealed class DeviceOption : ObservableObject
     public override string ToString() => Name;
 }
 
+/// <summary>One language of the searchable picker: checked ones are this recording's set (none = Auto).</summary>
+public sealed class LanguageCheck : ObservableObject
+{
+    private bool _isChecked;
+
+    public LanguageCheck(RecBox.Core.Transcription.LanguageCatalog.Entry entry) => Entry = entry;
+
+    public RecBox.Core.Transcription.LanguageCatalog.Entry Entry { get; }
+    public string Code => Entry.Code;
+    public string Label => Entry.Native == Entry.English ? Entry.English : $"{Entry.Native} - {Entry.English}";
+    public Action<LanguageCheck>? Changed { get; set; }
+
+    public bool IsChecked
+    {
+        get => _isChecked;
+        set
+        {
+            if (SetProperty(ref _isChecked, value)) Changed?.Invoke(this);
+        }
+    }
+}
+
 /// <summary>A code in a picker (language, coach language, Translate to, interface language), named in the interface language.</summary>
 public sealed class LanguageOption : ObservableObject
 {
@@ -175,7 +197,11 @@ public partial class MainViewModel : ObservableObject
         _checkUpdatesOnStart = _settings.CheckUpdatesOnStart;
         _selectedModel = WhisperModels.Choice(_settings.WhisperModel);
         _liveEnabled = _settings.LiveTranscribeOn;
-        _selectedLanguage = Languages.FirstOrDefault(l => l.Code == _settings.Language) ?? Languages[0];
+        _selectedLanguage = LanguageOptionFor(_settings.Language);
+        LanguageChecksView = System.Windows.Data.CollectionViewSource.GetDefaultView(LanguageChecks);
+        LanguageChecksView.Filter = o => o is LanguageCheck lc && RecBox.Core.Transcription.LanguageCatalog.Matches(lc.Entry, LanguageSearch);
+        foreach (var lc in LanguageChecks) lc.Changed = OnLanguageCheckChanged;
+        SyncLanguageChecks(_selectedLanguage.Code);
         _livePanelOpen = _settings.LivePanelOpen;
         _livePanelWidth = Math.Clamp(_settings.LivePanelWidth, 300, 900);
         var coach = _settings.Coach ??= new CoachSettings();
@@ -218,8 +244,23 @@ public partial class MainViewModel : ObservableObject
     public ObservableCollection<LiveLineItem> LiveLines { get; } = new();
 
     /// <summary>The language picker on the main screen and the live panel: Auto (detect once, then keep), each language, Vietnamese + English.</summary>
-    public IReadOnlyList<LanguageOption> Languages { get; } =
-        RecBox.Core.Transcription.Languages.Choices.Select(c => new LanguageOption(c.Code, Lang.ChoiceDisplay)).ToArray();
+    public ObservableCollection<LanguageOption> Languages { get; } =
+        new(RecBox.Core.Transcription.Languages.Choices.Select(c => new LanguageOption(c.Code, Lang.ChoiceDisplay)));
+
+    /// <summary>Every Whisper language for the searchable multi-select (native and English names, search ignores diacritics).</summary>
+    public IReadOnlyList<LanguageCheck> LanguageChecks { get; } =
+        RecBox.Core.Transcription.LanguageCatalog.All.Select(e => new LanguageCheck(e)).ToArray();
+
+    /// <summary>The checked languages as removable chips, in the order they were checked (the first is the main one).</summary>
+    public ObservableCollection<LanguageCheck> CheckedLanguages { get; } = new();
+
+    /// <summary><see cref="LanguageChecks"/> filtered by <see cref="LanguageSearch"/>.</summary>
+    public System.ComponentModel.ICollectionView LanguageChecksView { get; }
+
+    [ObservableProperty] private string _languageSearch = "";
+
+    public bool NoLanguageChecked => CheckedLanguages.Count == 0;
+    public bool NoLanguageMatches => !LanguageChecks.Any(c => RecBox.Core.Transcription.LanguageCatalog.Matches(c.Entry, LanguageSearch));
 
     // ---------- interface language ----------
     /// <summary>Settings: Follow Windows (""), English, Tiếng Việt.</summary>
@@ -440,8 +481,75 @@ public partial class MainViewModel : ObservableObject
         UpdateModelStatus(); // the Auto pick and its reason depend on the graphics card setting
     }
     partial void OnCheckUpdatesOnStartChanged(bool value) => Persist(s => s.CheckUpdatesOnStart = value);
+    /// <summary>The picker entry of a language setting; a set not in the fixed list ("vi,ja,ko") gets its own entry.</summary>
+    private LanguageOption LanguageOptionFor(string? code)
+    {
+        code = string.IsNullOrWhiteSpace(code) ? Lang.Auto : code;
+        if (Languages.FirstOrDefault(l => l.Code == code) is { } known) return known;
+        var made = new LanguageOption(code, Lang.ChoiceDisplay);
+        Languages.Add(made);
+        return made;
+    }
+
+    private bool _syncingChecks;
+
+    /// <summary>A box checked or unchecked: the set becomes the language (none = Auto, one = fixed, more = mixed).</summary>
+    private void OnLanguageCheckChanged(LanguageCheck c)
+    {
+        if (_syncingChecks) return;
+        if (c.IsChecked)
+        {
+            if (!CheckedLanguages.Contains(c)) CheckedLanguages.Add(c);
+        }
+        else CheckedLanguages.Remove(c);
+        OnPropertyChanged(nameof(NoLanguageChecked));
+        var code = RecBox.Core.Transcription.LanguageCatalog.ToSpec(CheckedLanguages.Select(x => x.Code));
+        _syncingChecks = true;
+        try { SelectedLanguage = LanguageOptionFor(code); }
+        finally { _syncingChecks = false; }
+    }
+
+    /// <summary>The boxes and chips follow the language setting (load, the live panel's picker).</summary>
+    private void SyncLanguageChecks(string? code)
+    {
+        if (_syncingChecks) return;
+        _syncingChecks = true;
+        try
+        {
+            CheckedLanguages.Clear();
+            foreach (var c in LanguageChecks) c.IsChecked = false;
+            foreach (var k in RecBox.Core.Transcription.LanguageCatalog.FromSpec(code))
+                if (LanguageChecks.FirstOrDefault(x => x.Code == k) is { } c)
+                {
+                    c.IsChecked = true;
+                    CheckedLanguages.Add(c);
+                }
+        }
+        finally { _syncingChecks = false; }
+        OnPropertyChanged(nameof(NoLanguageChecked));
+    }
+
+    [RelayCommand]
+    private void RemoveLanguage(LanguageCheck? c)
+    {
+        if (c is not null) c.IsChecked = false;
+    }
+
+    [RelayCommand]
+    private void ClearLanguages()
+    {
+        foreach (var c in CheckedLanguages.ToList()) c.IsChecked = false;
+    }
+
+    partial void OnLanguageSearchChanged(string value)
+    {
+        LanguageChecksView?.Refresh();
+        OnPropertyChanged(nameof(NoLanguageMatches));
+    }
+
     partial void OnSelectedLanguageChanged(LanguageOption value)
     {
+        SyncLanguageChecks(value.Code);
         Persist(s => s.Language = value.Code);
         if (_loading) return;
         Log.Info($"language chosen: {value.Code}{(IsRecording ? " (during the recording: live text uses it from the next piece of speech)" : "")}");
@@ -949,6 +1057,35 @@ public partial class MainViewModel : ObservableObject
 
     /// <summary>True while a recording or its save is still running, so closing has to wait for it.</summary>
     public bool HasWorkToFinish => _session is not null || _transcripts.Count > 0;
+
+    /// <summary>A recording or its save is running: closing saves it first and never asks.</summary>
+    public bool HasRecordingToSave => _session is not null;
+
+    /// <summary>A transcript is queued or running: closing asks first (keep running, stop and resume later, cancel).</summary>
+    public bool IsTranscriptRunning => _transcripts.Count > 0;
+
+    /// <summary>Ends when every transcript queued so far has ended.</summary>
+    public Task TranscriptsIdle => _transcripts.Idle;
+
+    /// <summary>
+    /// At start: every recording whose transcript was interrupted (RecBox closed while it ran) is queued again and
+    /// resumes from its checkpoint, never from zero. Returns how many.
+    /// </summary>
+    public int ResumeInterruptedTranscripts()
+    {
+        var n = 0;
+        foreach (var dir in TranscriptionService.InterruptedSessions(_settings.OutputFolder))
+        {
+            if (SessionManifest.Load(dir) is not { } m) continue;
+            var settings = _settings.Clone();
+            var language = m.Transcript?.Language;
+            Log.Info($"transcript of {dir} was interrupted: resuming it");
+            _ = _transcripts.Enqueue(dir, () => TranscribeAsync(dir, m, settings, language));
+            n++;
+        }
+        if (n > 0) Say(nameof(Notice), () => Loc.F("tx_resuming", n));
+        return n;
+    }
 
     /// <summary>Never throws: a failed save is shown in Error and logged.</summary>
     private async Task<SessionManifest?> SaveAsync(RecordingSession session)
@@ -1915,7 +2052,11 @@ public partial class MainViewModel : ObservableObject
     partial void OnCoachRoleChanged(string value) => CoachSetupChanged(s => s.Role = value);
     partial void OnCoachStyleChanged(StyleOption value) => CoachSetupChanged(s => s.Style = value.Style.Key);
     partial void OnCoachInstructionsChanged(string value) => CoachSetupChanged(s => s.Instructions = value);
-    partial void OnCoachLanguageChanged(LanguageOption value) => CoachSetupChanged(s => s.OutputLanguage = value.Code);
+    partial void OnCoachLanguageChanged(LanguageOption value) => CoachSetupChanged(s =>
+    {
+        s.OutputLanguage = value.Code;
+        if (!_loading) s.OutputLanguageChosen = true; // saved as the default from now on
+    });
     partial void OnCaptureSlidesChanged(bool value) => PersistCoach(s => s.CaptureSlides = value);
     partial void OnSlideWindowChanged(string value) => PersistCoach(s => s.SlideWindow = value.Trim());
     partial void OnCoachSetupOpenChanged(bool value)

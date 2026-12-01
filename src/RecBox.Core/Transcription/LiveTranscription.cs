@@ -980,7 +980,10 @@ public sealed class LiveTranscriber
                 if (pieces.Count == 0) continue;
                 var text = TranscriptFilter.Join(pieces);
                 if (TranscriptFilter.IsNoise(text.Replace("[?]", "").Trim())) continue;
-                if (RepeatsItself(c.Source, text, c.Start))
+                // quiet audio (low level, or Whisper itself says no speech): the filler and repeat rules of quiet audio apply
+                var quiet = TrackLevel.RmsDb(c.Samples) < TrackLevel.QuietRmsDb
+                            || (segs.Count > 0 && segs.All(s => s.NoSpeech >= TranscriptFilter.QuietNoSpeech));
+                if (RepeatsItself(c.Source, text, c.Start, quiet))
                 {
                     LoopLinesDropped++;
                     Log.Info($"live text: chunk {id} dropped a repeated line ({c.Source})");
@@ -1006,10 +1009,10 @@ public sealed class LiveTranscriber
     }
 
     /// <summary>The model looping over chunks: the same words as this source's last line (4+ words), or as its last two lines.</summary>
-    private bool RepeatsItself(LiveSource source, string text, TimeSpan at)
+    private bool RepeatsItself(LiveSource source, string text, TimeSpan at, bool quiet)
     {
         if (!_repeats.TryGetValue(source, out var guard)) _repeats[source] = guard = new TranscriptFilter.RepeatGuard();
-        return guard.IsRepeat(text, at.TotalSeconds);
+        return guard.IsRepeat(text, at.TotalSeconds, quiet);
     }
 
     private void Add(LiveLine line)
