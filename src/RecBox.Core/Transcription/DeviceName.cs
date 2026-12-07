@@ -19,4 +19,13 @@ public static class DeviceName
     /// <summary>"the NVIDIA ... GPU", or "the graphics card" / "the processor" when the name is unknown.</summary>
     public static string Where(string? raw, bool gpu) =>
         gpu ? (Friendly(raw) is { } n ? Loc.F("where_named", n) : Loc.T("where_gpu")) : Loc.T("where_cpu");
+
+    /// <summary>The speech engine that ran, from the worker's runtime: "faster-whisper on CUDA", "whisper.cpp on Vulkan",
+    /// "whisper.cpp on CPU"; null before an engine loaded.</summary>
+    public static string? Engine(string? runtime)
+    {
+        if (string.IsNullOrWhiteSpace(runtime)) return null;
+        if (runtime.StartsWith("faster-whisper", StringComparison.OrdinalIgnoreCase)) return Loc.T("engine_fw_cuda");
+        return Decode.OnGpu(runtime) ? Loc.F("engine_cpp_gpu", runtime.Trim()) : Loc.T("engine_cpp_cpu");
+    }
 }

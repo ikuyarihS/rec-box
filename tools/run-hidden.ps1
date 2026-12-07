@@ -7,12 +7,42 @@
 # on timeout, or when this script ends for any reason, the whole tree is ended (only what this script
 # started, never other processes). Run a long job (a full replay) with this script itself detached.
 # A crash exit code (0xC0000005, 0xC000026B ...) is reported as exit=<n> (0x<hex>), never as a script error.
+#
+# GPU guard (one heavy GPU job at a time, never next to the owner's live use): a replay (--replay in -ArgLine)
+# starts only when no speech job runs on the card: busy means ONLY another RecBox.exe running --live-worker or
+# --replay, or python running live.py (the meeting kit). The RecBox window alone, browsers and local AI servers
+# (nvidia-smi compute apps such as brave.exe or llama-server.exe) are not counted: the brain-gpu speech hold stops
+# its servers only once a --replay runs, so counting them would block every replay. Busy: it waits up to
+# -BusyWaitSec (checks every 15 s), then exits 75 without starting anything; it never stops or touches the busy
+# processes. -NoGpuGuard skips the check.
+# Test the busy rule without starting anything: -BusyTestName <process name> -BusyTestCommandLine "<command line>"
+# prints "busy: <label>" or "not busy" and exits 0.
 param(
-    [Parameter(Mandatory)] [string] $Exe,
+    [string] $Exe = "",
     [string] $ArgLine = "",
-    [int] $TimeoutSec = 300
+    [int] $TimeoutSec = 300,
+    [switch] $NoGpuGuard,
+    [int] $BusyWaitSec = 0,
+    [string] $BusyTestName = "",
+    [string] $BusyTestCommandLine = ""
 )
 $ErrorActionPreference = "Stop"
+
+# One process: a label when it is a speech job on the GPU (RecBox live worker or replay, the kit's live.py), else $null.
+function Get-BusyLabel([string] $Name, [string] $CommandLine, [int] $ProcessId) {
+    if ($Name -ieq "RecBox.exe" -and $CommandLine -imatch '(^|[\s"])--(live-worker|replay)([\s"]|$)') {
+        return "RecBox.exe --$($Matches[2].ToLowerInvariant()) pid=$ProcessId"
+    }
+    if ($Name -ilike "python*" -and $CommandLine -imatch 'live\.py') { return "kit $Name pid=$ProcessId" }
+    return $null
+}
+
+if ($BusyTestName -ne "") {
+    $label = Get-BusyLabel $BusyTestName $BusyTestCommandLine 0
+    if ($label) { Write-Output "busy: $label" } else { Write-Output "not busy" }
+    exit 0
+}
+if ($Exe -eq "") { throw "-Exe is required" }
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -80,6 +110,31 @@ public static class HiddenDesktop {
     public static int Signed(uint code) { return unchecked((int)code); }
 }
 "@
+
+# What already runs speech on the GPU: another RecBox.exe --live-worker or --replay, the kit (python live.py). Nothing else.
+function Get-GpuBusy {
+    $busy = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        if ($p.ProcessId -eq $PID) { continue }
+        $label = Get-BusyLabel ([string]$p.Name) ([string]$p.CommandLine) ([int]$p.ProcessId)
+        if ($label) { $busy.Add($label) }
+    }
+    return $busy.ToArray()
+}
+
+if (-not $NoGpuGuard -and $ArgLine -match '(^|\s)--replay(\s|$)') {
+    $deadline = (Get-Date).AddSeconds([Math]::Max(0, $BusyWaitSec))
+    while ($true) {
+        $busy = @(Get-GpuBusy)
+        if ($busy.Count -eq 0) { break }
+        if ((Get-Date) -ge $deadline) {
+            Write-Output ("gpu busy, not started (one heavy GPU job at a time; nothing was stopped): " + ($busy -join "; "))
+            exit 75
+        }
+        Write-Output ("gpu busy, waiting: " + ($busy -join "; "))
+        Start-Sleep -Seconds 15
+    }
+}
 
 $name = "recbox-test-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 $desk = [HiddenDesktop]::CreateDesktop($name, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0x10000000, [IntPtr]::Zero)

@@ -105,12 +105,17 @@ public static class Replay
 
             var sw = new Stopwatch();
             Func<TimeSpan> clock = () => TimeSpan.FromTicks((long)(sw.Elapsed.Ticks * speed));
+            // the kit-format rolling file of this replay (a copy folder: an earlier replay's file is replaced)
+            var kitFile = Path.Combine(dir, KitTranscript.FileName);
+            try { File.Delete(kitFile); } catch (IOException) { }
+            stats["kitFile"] = KitTranscript.FileName;
             var live = new LiveTranscriber(new LiveTranscriberOptions
             {
                 Choice = choice,
                 Language = settings.Language,
                 Vad = new VadService(SileroModel.Path),
                 Clock = clock,
+                KitFile = kitFile,
             });
             live.StatusChanged += s => Say($"live status: {s}");
             live.LanguageChanged += d => Say($"live language: {d}");
@@ -123,6 +128,7 @@ public static class Replay
             var block = mic.WaveFormat.AverageBytesPerSecond / 10; // 100 ms, as the capture taps deliver
             var bufMic = new byte[block];
             var bufSpk = new byte[block];
+            var gpuBusy = new GpuBusySampler();
             sw.Start();
             var lastReport = 0.0;
             for (var k = 1; ; k++)
@@ -144,6 +150,9 @@ public static class Replay
             var fed = clock().TotalSeconds;
             // the app's Stop: 3 s grace for the last chunks
             var result = await run.End(TimeSpan.FromSeconds(3))!;
+            var gpu = gpuBusy.Stop();
+            object msPerAudioSecond = live.DecodedSeconds > 0 ? Math.Round(live.DecodeMs / live.DecodedSeconds, 1) : GpuBusySampler.Unmeasured;
+            Say($"gpu busy (nvidia-smi utilization.gpu, every 1 s): avg {gpu.Avg} %, p95 {gpu.P95} %, {gpu.Samples} sample(s); decode {msPerAudioSecond} ms per audio second");
             LiveTranscriptStore.Save(dir, manifest.Id, result, false);
             language = result.LanguageEffective;
 
@@ -168,6 +177,10 @@ public static class Replay
                 ["lagP95"] = Pct(0.95),
                 ["lagMaxLine"] = lags.Length == 0 ? 0 : Math.Round(lags[^1], 1),
                 ["fedSeconds"] = Math.Round(fed, 1),
+                ["gpuBusyAvg"] = gpu.Avg,
+                ["gpuBusyP95"] = gpu.P95,
+                ["gpuBusySamples"] = gpu.Samples,
+                ["decodeMsPerAudioSecond"] = msPerAudioSecond,
             };
             Say($"live done: {JsonSerializer.Serialize(stats["live"])}");
         }
@@ -199,6 +212,75 @@ public static class Replay
         if (model.IsPresent) return;
         Say($"downloading {model.Name} (once)");
         await TranscriptionService.DownloadAsync(model, null, CancellationToken.None);
+    }
+}
+
+/// <summary>
+/// GPU busy during a replay: nvidia-smi --query-gpu=utilization.gpu once a second, hidden, killed after 3 s when slow.
+/// No nvidia-smi (or not one reading): "unmeasured", never 0.
+/// </summary>
+internal sealed class GpuBusySampler
+{
+    public const string Unmeasured = "unmeasured";
+    private readonly List<int> _samples = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _loop;
+    private bool _missing;
+
+    public GpuBusySampler() => _loop = Task.Run(LoopAsync);
+
+    private async Task LoopAsync()
+    {
+        while (!_cts.IsCancellationRequested && !_missing)
+        {
+            var next = Task.Delay(1000, _cts.Token);
+            if (Sample() is { } v) lock (_samples) _samples.Add(v);
+            try { await next; } catch (OperationCanceledException) { return; }
+        }
+    }
+
+    /// <summary>One reading (the busiest NVIDIA card, percent), or null: no nvidia-smi, slower than 3 s, or unreadable.</summary>
+    private int? Sample()
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("nvidia-smi.exe", "--query-gpu=utilization.gpu --format=csv,noheader,nounits")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            });
+            if (p is null) { _missing = true; return null; }
+            var read = p.StandardOutput.ReadToEndAsync();
+            _ = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(3000))
+            {
+                try { p.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                return null;
+            }
+            return read.Wait(1000) ? Parse(read.Result) : null;
+        }
+        catch (System.ComponentModel.Win32Exception) { _missing = true; return null; }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException) { return null; }
+    }
+
+    /// <summary>The highest percent in nvidia-smi's lines ("37" per card), null when none parses.</summary>
+    internal static int? Parse(string output)
+    {
+        int? best = null;
+        foreach (var line in output.Split('\n'))
+            if (int.TryParse(line.Trim().TrimEnd('%').Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v is >= 0 and <= 100)
+                best = Math.Max(best ?? 0, v);
+        return best;
+    }
+
+    /// <summary>Stops sampling: the average and the 95th percentile in percent, or "unmeasured" with no reading.</summary>
+    public (object Avg, object P95, int Samples) Stop()
+    {
+        _cts.Cancel();
+        try { _loop.Wait(TimeSpan.FromSeconds(4)); } catch (AggregateException) { }
+        int[] s;
+        lock (_samples) s = _samples.OrderBy(x => x).ToArray();
+        if (s.Length == 0) return (Unmeasured, Unmeasured, 0);
+        return (Math.Round(s.Average(), 1), s[Math.Min(s.Length - 1, (int)(0.95 * s.Length))], s.Length);
     }
 }
 

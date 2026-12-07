@@ -828,16 +828,22 @@ public sealed class WorkerAndLogTests : IDisposable
         var merged = CatchUp.Merge(batch);
         Assert.Equal(15, merged.Start.TotalSeconds, 2);
         Assert.Equal(29, merged.End.TotalSeconds, 2);
-        // over a minute behind (1.3.1; 1.3.0 waited 3 minutes): older speech skipped, the last 20 s kept
+        // 1.3.3: far behind (290 s, 115.5 s) nothing is skipped; every queued piece stays and is decoded later
         pending = new List<SpeechChunk> { C(10, 20), C(30, 40), C(250, 255), C(285, 288) };
-        (batch, skipped) = CatchUp.Take(pending, TimeSpan.FromSeconds(300));
-        Assert.Equal(3, skipped.Count);
-        Assert.Equal(285, batch[0].Start.TotalSeconds, 2);
-        // the 2026-12-01 meeting: 115.5 s behind is now caught up, never left to drift
+        var total = pending.Count;
+        var decoded = 0;
+        while (pending.Count > 0)
+        {
+            (batch, skipped) = CatchUp.Take(pending, TimeSpan.FromSeconds(300));
+            Assert.Empty(skipped);
+            Assert.NotEmpty(batch);
+            decoded += batch.Count;
+        }
+        Assert.Equal(total, decoded);
         pending = new List<SpeechChunk> { C(10, 15), C(100, 105) };
         (batch, skipped) = CatchUp.Take(pending, TimeSpan.FromSeconds(115.5));
-        Assert.Single(skipped);
-        Assert.Equal(100, batch[0].Start.TotalSeconds, 2);
+        Assert.Empty(skipped);
+        Assert.Equal(2, batch.Count + pending.Count);
         Assert.Equal("Live", LivePolicy.LagText(0.4));
         Assert.Equal("~3 s behind", LivePolicy.LagText(3.2));
     }
@@ -866,7 +872,7 @@ public sealed class WorkerAndLogTests : IDisposable
     }
 
     [Fact]
-    public async Task LiveText_FarBehind_SkipsOlderSpeech_AndSaysSo()
+    public async Task LiveText_FarBehind_KeepsEverySpeechPiece()
     {
         var statuses = new List<string>();
         var live = Live(c => new FakeLiveWorker(c, _ => false, r => Said(r, $"text {r.Id}")), () => TimeSpan.FromSeconds(300));
@@ -879,9 +885,11 @@ public sealed class WorkerAndLogTests : IDisposable
         var lines = await live.StopAsync(TimeSpan.FromSeconds(2));
 
         Assert.Equal("base", live.ModelKey);
-        Assert.Contains(statuses, s => s.Contains("skipped"));
-        Assert.Contains(lines, l => l.IsNote && l.Text.Contains("skipped"));
-        Assert.True(live.SkippedSeconds > 0);
+        // 1.3.3: no skip at any lag; every queued piece makes a line, no "skipped" note or status
+        Assert.DoesNotContain(statuses, s => s.Contains("skipped"));
+        Assert.DoesNotContain(lines, l => l.IsNote && l.Text.Contains("skipped"));
+        Assert.Equal(0, live.SkippedSeconds);
+        Assert.Equal(3, lines.Count(l => !l.IsNote));
     }
 
     [Fact]

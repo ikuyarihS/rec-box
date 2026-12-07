@@ -16,7 +16,9 @@ namespace RecBox.Core.Transcription;
 // --vad-worker process; loudness only as a fallback) -> LiveTranscriber queue -> one long-lived live
 // worker process -> filters, language lock, echo tag -> lines on screen and on disk.
 // Nothing here can block or slow the recording: the tap only copies a buffer into a bounded queue
-// that drops the oldest buffer when full, and Whisper runs in another process below normal priority.
+// that drops the oldest buffer when full, and Whisper runs in another process at normal priority (1.3.3: below
+// normal let any busy app starve live text). A mic piece that only repeats the system audio of the same moment is
+// skipped before decode (EchoGate), so remote speech is decoded once; pieces are cut at most ~4 s (LiveCuts).
 // ---------------------------------------------------------------------------------------------
 
 /// <summary>One request line to the live worker: transcribe this chunk WAV.</summary>
@@ -263,7 +265,7 @@ public sealed class LiveFeed
         _clock = clock;
         _onChunk = onChunk;
         if (vad is null) _chunker = new VoiceChunker(source);
-        else _segmenter = new KitSegmenter(source, vad);
+        else _segmenter = new KitSegmenter(source, vad) { Pause = LiveCuts.Pause, MinSeg = LiveCuts.MinSeg, MaxSeg = LiveCuts.MaxSeg };
         _channel = Channel.CreateBounded<Buf>(
             new BoundedChannelOptions(capacity) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true },
             dropped =>
@@ -299,6 +301,12 @@ public sealed class LiveFeed
 
     /// <summary>Times the speech detector was unavailable and loudness was used instead.</summary>
     public int VadFallbacks => _segmenter?.Fallbacks ?? 0;
+
+    /// <summary>
+    /// The last <see cref="EchoGate.HistorySeconds"/> of this feed's 16 kHz audio, by recording position (the echo check
+    /// before decode reads the system audio here; a queued piece older than that is decoded with the check skipped, counted).
+    /// </summary>
+    public AudioHistory History { get; } = new(EchoGate.HistorySeconds);
 
     /// <summary>Capture thread: copies the buffer and returns at once.</summary>
     public void Push(byte[] data, int count, WaveFormat format)
@@ -391,7 +399,8 @@ public sealed class LiveFeed
 
     private void Feed(float[] samples)
     {
-        Interlocked.Add(ref _out, samples.Length);
+        var end = Interlocked.Add(ref _out, samples.Length);
+        History.Write(end - samples.Length, samples);
         foreach (var c in _segmenter is not null ? _segmenter.Push(samples) : _chunker!.Push(samples)) _onChunk(c);
     }
 
@@ -461,6 +470,14 @@ public sealed class ProcessLiveWorker : ILiveWorker
     private int _pid;
     private volatile LiveWorkerCrashedException? _ended;
 
+    /// <summary>The JSON of a reply line: found after the "@live " marker anywhere in the line, also when junk (a library
+    /// print without a newline) is glued in front of it; null when the line holds no reply.</summary>
+    public static string? LivePayload(string line)
+    {
+        var at = line.IndexOf("@live {", StringComparison.Ordinal);
+        return at < 0 ? null : line[(at + 6)..];
+    }
+
     public ProcessLiveWorker(LiveWorkerConfig config, Func<LiveWorkerConfig, ProcessStartInfo>? launch = null)
     {
         _config = config;
@@ -511,8 +528,9 @@ public sealed class ProcessLiveWorker : ILiveWorker
         }
         _p = p;
         _pid = p.Id;
-        WorkerPriority.Lower(p);
-        Log.Info($"live worker {_pid} started (model {_config.ModelKey}, {(_config.Gpu ? "GPU first" : "CPU")}, {_config.Threads} thread(s), below normal priority)");
+        // normal priority (1.3.3): below normal, a busy browser or screen share starved the decode and live text fell 30-70 s behind
+        try { p.PriorityClass = ProcessPriorityClass.Normal; } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        Log.Info($"live worker {_pid} started (model {_config.ModelKey}, {(_config.Gpu ? "GPU first" : "CPU")}, {_config.Threads} thread(s), normal priority)");
         p.BeginErrorReadLine();
         _ = Task.Run(ReadLoopAsync);
         try
@@ -585,9 +603,9 @@ public sealed class ProcessLiveWorker : ILiveWorker
                         _ready.TrySetException(new LiveWorkerCrashedException(ready?.Error ?? Loc.T("lte_no_model")));
                     }
                 }
-                else if (line.StartsWith("@live ", StringComparison.Ordinal))
+                else if (LivePayload(line) is { } payload)
                 {
-                    if (Parse<LiveReply>(line[6..]) is { } reply && _pending.TryGetValue(reply.Id, out var tcs)) tcs.TrySetResult(reply);
+                    if (Parse<LiveReply>(payload) is { } reply && _pending.TryGetValue(reply.Id, out var tcs)) tcs.TrySetResult(reply);
                 }
                 else
                 {
@@ -644,7 +662,7 @@ public sealed class ProcessLiveWorker : ILiveWorker
     }
 }
 
-/// <summary>How far behind live text is, in words (falling behind itself is handled by CatchUp: merge, then skip; never a smaller model).</summary>
+/// <summary>How far behind live text is, in words (falling behind itself is handled by CatchUp: queued pieces are merged and all decoded, none dropped at any lag; never a smaller model).</summary>
 public static class LivePolicy
 {
     public static string LagText(double lagSeconds) => CatchUp.LagText(lagSeconds);
@@ -666,8 +684,286 @@ public sealed class LiveScrollFollow
     public void JumpToLatest() => Following = true;
 }
 
+/// <summary>
+/// How live text cuts speech (1.3.3, live only; the transcript after Stop is not cut by these): at a 0.35 s pause,
+/// or at the quietest gap once a piece reaches 4 s. 1.3.2 waited 0.45 s and cut at 8 s, so a line came 8 s + decode late.
+/// </summary>
+public static class LiveCuts
+{
+    public const double Pause = 0.35;
+    public const double MinSeg = 1.5;
+    public const double MaxSeg = 4.0;
+}
+
+/// <summary>What the echo check before decode found for one queued mic piece.</summary>
+public enum EchoVerdict
+{
+    /// <summary>The piece follows the system audio: not decoded.</summary>
+    Echo,
+    /// <summary>The owner speaks (or no echo found): decoded.</summary>
+    Speech,
+    /// <summary>The system audio of the piece is not written yet: decoded as before when taken.</summary>
+    Pending,
+    /// <summary>The history no longer holds the piece's system audio: the check is skipped, the piece decoded and counted.</summary>
+    Unchecked,
+}
+
+/// <summary>A rolling window of one feed's 16 kHz audio by absolute sample position; unwritten or overwritten positions read as silence.</summary>
+public sealed class AudioHistory
+{
+    private readonly float[] _buf;
+    private readonly object _gate = new();
+    private long _end;
+
+    public AudioHistory(double seconds) => _buf = new float[Math.Max(1, (int)(seconds * KitSegmenter.Rate))];
+
+    /// <summary>One past the last sample position written.</summary>
+    public long End { get { lock (_gate) return _end; } }
+
+    /// <summary>The oldest sample position still held (positions before it were overwritten and read as silence).</summary>
+    public long Oldest { get { lock (_gate) return Math.Max(0, _end - _buf.Length); } }
+
+    public void Write(long at, ReadOnlySpan<float> samples)
+    {
+        if (at < 0) return;
+        lock (_gate)
+        {
+            for (var i = 0; i < samples.Length; i++) _buf[(at + i) % _buf.Length] = samples[i];
+            _end = Math.Max(_end, at + samples.Length);
+        }
+    }
+
+    public float[] Read(long start, int count)
+    {
+        var r = new float[Math.Max(0, count)];
+        lock (_gate)
+        {
+            var oldest = Math.Max(0, _end - _buf.Length);
+            for (var i = 0; i < r.Length; i++)
+            {
+                var p = start + i;
+                if (p >= oldest && p < _end) r[i] = _buf[p % _buf.Length];
+            }
+        }
+        return r;
+    }
+}
+
+/// <summary>
+/// The echo check BEFORE decode (1.3.3): a mic piece whose loudness follows the system audio of the same moment
+/// (0-0.5 s later, the way a mic hears the speakers or the earbuds) is the remote voice again and is not decoded.
+/// It is decoded as before (and still gets the after-decode echo tag) when the owner speaks: mic speech while the
+/// system audio is silent, or a loudness shape that does not follow the system audio.
+/// </summary>
+public static class EchoGate
+{
+    public const int Frame = 320; // 20 ms at 16 kHz
+    public const double MaxDelaySeconds = 0.5;
+    /// <summary>
+    /// System audio kept for the check (about 7.7 MB per feed): covers the queue up to 2 minutes behind. A piece older
+    /// than that cannot be compared; it is decoded with the check skipped (<see cref="EchoVerdict.Unchecked"/>), never
+    /// read as silence and called "not an echo".
+    /// </summary>
+    public const double HistorySeconds = 120;
+    public const double MinCorrelation = 0.6;
+    /// <summary>System audio at or above this level (dBFS) is playing.</summary>
+    public const double ActiveDb = -50;
+    /// <summary>Mic frames within this many dB of the piece's loudest frame are speech.</summary>
+    public const double VoicedRangeDb = 25;
+    /// <summary>At least this share of the mic speech must have system audio playing under it.</summary>
+    public const double MinSpeakerShare = 0.6;
+    /// <summary>More than this share of mic speech with the system audio silent is the owner talking.</summary>
+    public const double MaxOwnShare = 0.15;
+
+    public static int DelaySamples => (int)(MaxDelaySeconds * KitSegmenter.Rate);
+
+    /// <summary>
+    /// The check for one queued mic piece starting at <paramref name="startSeconds"/> against the system audio history:
+    /// Unchecked when the history no longer holds the system audio from <see cref="DelaySamples"/> before the piece's
+    /// start (overwritten: live text is further behind than the history), so the caller skips the check honestly;
+    /// Pending when the system audio of the piece is not written yet; else Echo or Speech by <see cref="IsEcho"/>.
+    /// </summary>
+    public static EchoVerdict Check(AudioHistory speaker, double startSeconds, float[] mic, out double score)
+    {
+        score = 0;
+        var start = (long)Math.Round(startSeconds * KitSegmenter.Rate) - DelaySamples;
+        var count = mic.Length + DelaySamples;
+        if (Math.Max(0, start) < speaker.Oldest) return EchoVerdict.Unchecked;
+        if (start + count > speaker.End) return EchoVerdict.Pending;
+        return IsEcho(mic, speaker.Read(start, count), out score) ? EchoVerdict.Echo : EchoVerdict.Speech;
+    }
+
+    /// <summary>
+    /// <paramref name="speaker"/>: the system audio from <see cref="DelaySamples"/> before the mic piece's start to its
+    /// end (shorter or silent: never an echo). <paramref name="score"/>: the best loudness correlation found.
+    /// </summary>
+    public static bool IsEcho(float[] mic, float[] speaker, out double score)
+    {
+        score = 0;
+        var d = DelaySamples / Frame;
+        var mf = mic.Length / Frame;
+        if (mf < 10 || speaker.Length < (mf + d) * Frame) return false;
+        var m = Db(mic, mf);
+        var s = Db(speaker, mf + d);
+        var top = m.Max();
+        var voiced = Enumerable.Range(0, mf).Where(i => m[i] > top - VoicedRangeDb).ToList();
+        if (voiced.Count < 5) return false;
+        var bestK = 0;
+        var best = double.MinValue;
+        for (var k = 0; k <= d; k++)
+        {
+            var r = Pearson(m, s, d - k, mf);
+            if (r > best) { best = r; bestK = k; }
+        }
+        score = best;
+        if (best < MinCorrelation) return false;
+        int active = 0, own = 0;
+        foreach (var i in voiced)
+        {
+            var j = d + i - bestK;
+            if (s[j] >= ActiveDb) active++;
+            var near = double.MinValue;
+            for (var q = Math.Max(0, j - 3); q <= Math.Min(s.Length - 1, j + 3); q++) near = Math.Max(near, s[q]);
+            if (near < ActiveDb) own++;
+        }
+        return active >= MinSpeakerShare * voiced.Count && own <= MaxOwnShare * voiced.Count;
+    }
+
+    private static double[] Db(float[] x, int frames)
+    {
+        var r = new double[frames];
+        for (var f = 0; f < frames; f++)
+        {
+            double sum = 0;
+            for (var i = f * Frame; i < (f + 1) * Frame; i++) sum += (double)x[i] * x[i];
+            r[f] = sum <= 1e-12 ? -80 : Math.Max(-80, 10 * Math.Log10(sum / Frame));
+        }
+        return r;
+    }
+
+    private static double Pearson(double[] m, double[] s, int offset, int n)
+    {
+        double ma = 0, sa = 0;
+        for (var i = 0; i < n; i++) { ma += m[i]; sa += s[i + offset]; }
+        ma /= n; sa /= n;
+        double num = 0, dm = 0, ds = 0;
+        for (var i = 0; i < n; i++)
+        {
+            var a = m[i] - ma;
+            var b = s[i + offset] - sa;
+            num += a * b; dm += a * a; ds += b * b;
+        }
+        return dm <= 1e-9 || ds <= 1e-9 ? 0 : num / Math.Sqrt(dm * ds);
+    }
+}
+
+/// <summary>
+/// The kit's rolling transcript (LIVE-MEETING-kit live.py), so the coaching monitor tails a RecBox recording
+/// unchanged: one line per live line, "[HH:MM:SS] [Remote]|[Me]|[Me?echo] text" at the wall clock of the line's
+/// start, appended and flushed per line, never rewritten.
+/// </summary>
+public sealed class KitTranscript
+{
+    public const string FileName = "live-kit.txt";
+    private static readonly UTF8Encoding Utf8 = new(false);
+    private readonly object _gate = new();
+
+    public KitTranscript(string path) => Path = path;
+
+    public string Path { get; }
+
+    public static string Tag(LiveLine line) => line.Speaker == "You" ? (line.Echo ? "[Me?echo]" : "[Me]") : "[Remote]";
+
+    public static string Format(LiveLine line, DateTime wall) =>
+        $"[{wall.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}] {Tag(line)} {line.Text.Replace("\r", " ").Replace("\n", " ").Trim()}";
+
+    /// <summary>Appends one line (notes are not kit lines); false when the file cannot be written (logged, live text goes on).</summary>
+    public bool Append(LiveLine line, DateTime wall)
+    {
+        if (line.IsNote || string.IsNullOrWhiteSpace(line.Text)) return false;
+        try
+        {
+            var bytes = Utf8.GetBytes(Format(line, wall) + "\n");
+            lock (_gate)
+            {
+                using var fs = new FileStream(Path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                fs.Write(bytes);
+                fs.Flush(true);
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"live text: {Path} not written: {ex.Message}");
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// Other speech engines already on the NVIDIA card (the kit's python, another RecBox, whisper): two large models on a
+/// 6 GB card slow each other down, so live text says so in its status (no dialog). nvidia-smi missing: none found.
+/// </summary>
+public static class GpuEngines
+{
+    private static readonly string[] Names = { "python", "whisper", "recbox", "ollama", "llama" };
+
+    /// <summary>Process names from "pid, name" lines of nvidia-smi --query-compute-apps, without <paramref name="ownPid"/>.</summary>
+    public static IReadOnlyList<string> Parse(string output, int ownPid)
+    {
+        var found = new List<string>();
+        foreach (var raw in output.Split('\n'))
+        {
+            var parts = raw.Trim().Split(',', 2);
+            if (parts.Length < 2 || !int.TryParse(parts[0].Trim(), out var pid) || pid == ownPid) continue;
+            var name = System.IO.Path.GetFileName(parts[1].Trim().Trim('"'));
+            if (name.Length > 0 && Names.Any(n => name.Contains(n, StringComparison.OrdinalIgnoreCase)) && !found.Contains(name, StringComparer.OrdinalIgnoreCase))
+                found.Add(name);
+        }
+        return found;
+    }
+
+    /// <summary>Runs nvidia-smi hidden (3 s at most, killed when slower); empty on any failure.</summary>
+    public static IReadOnlyList<string> Others()
+    {
+        try
+        {
+            using var p = new Process
+            {
+                StartInfo = new ProcessStartInfo("nvidia-smi", "--query-compute-apps=pid,process_name --format=csv,noheader")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                },
+            };
+            p.Start();
+            var read = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(3000))
+            {
+                try { p.Kill(true); } catch { }
+                return Array.Empty<string>();
+            }
+            return Parse(read.GetAwaiter().GetResult(), Environment.ProcessId);
+        }
+        catch (Exception ex)
+        {
+            Log.Info($"live text: no GPU process list ({ex.Message})");
+            return Array.Empty<string>();
+        }
+    }
+
+    /// <summary>The status note in the UI language: Loc key gpu_engine_shared (Strings.cs), {0} = the other engines.</summary>
+    public static string Warning(IReadOnlyList<string> others) => Loc.F("gpu_engine_shared", string.Join(", ", others));
+}
+
 public sealed class LiveTranscriberOptions
 {
+    /// <summary>The kit-format rolling transcript (live-kit.txt in the recording folder); null writes none.</summary>
+    public string? KitFile { get; init; }
+    /// <summary>A mic piece that only repeats the system audio of the same moment is skipped before decode (EchoGate).</summary>
+    public bool EchoSkip { get; init; } = true;
+    /// <summary>Other GPU speech engines (process names) checked before the live worker starts on the GPU; null: nvidia-smi for the real worker only.</summary>
+    public Func<IReadOnlyList<string>>? GpuEngines { get; init; }
     public required ModelChoice Choice { get; init; }
     /// <summary>The language setting: "auto" (detect once, then keep), a code, or "vi+en".</summary>
     public string Language { get; init; } = "auto";
@@ -676,7 +972,8 @@ public sealed class LiveTranscriberOptions
     /// <summary>Mic lines wait for the system audio to catch up, so an echo of the speakers is tagged (kit: ECHO_HOLD).</summary>
     public bool EchoHold { get; init; } = true;
     public Func<bool> Translate { get; init; } = () => false;
-    public Func<LiveWorkerConfig, ILiveWorker> WorkerFactory { get; init; } = c => new ProcessLiveWorker(c);
+    /// <summary>faster-whisper (the kit's engine) when it is on the machine, whisper.cpp otherwise or when it fails (LiveEngines).</summary>
+    public Func<LiveWorkerConfig, ILiveWorker> WorkerFactory { get; init; } = c => LiveEngines.Default.Create(c);
     public required Func<TimeSpan> Clock { get; init; }
     public string TempDir { get; init; } = Path.Combine(Path.GetTempPath(), $"recbox-live-{Environment.ProcessId}");
     public int MaxCrashes { get; init; } = 3;
@@ -689,7 +986,7 @@ public sealed class LiveTranscriberOptions
 /// Runs live text for one recording: two feeds (mic, system audio), one queue, one live worker process that is
 /// restarted when it crashes (at most MaxCrashes in CrashWindow, then live text stops and says why; the recording
 /// and the full transcript after Stop are not affected). Falling behind never switches to a smaller model: queued
-/// chunks of one source are decoded together, and only far behind are they skipped, with a note (CatchUp).
+/// chunks of one source are decoded together, and every queued piece is decoded later, at any lag (CatchUp).
 /// Every chunk goes through the kit's filters; the language is locked once (LanguageLock); mic lines wait for the
 /// system audio so an echo of the speakers is tagged.
 /// </summary>
@@ -713,10 +1010,13 @@ public sealed class LiveTranscriber
     private int _nextId;
     private volatile bool _failed;
     private bool _gpuReported;
+    private bool _gpuEnginesChecked;
+    private readonly KitTranscript? _kit;
 
     public LiveTranscriber(LiveTranscriberOptions options)
     {
         _o = options;
+        if (!string.IsNullOrWhiteSpace(options.KitFile)) _kit = new KitTranscript(options.KitFile);
         var c = options.Choice;
         _config = new LiveWorkerConfig(c.Model.Path, c.Model.Key, c.Gpu, options.Language, c.Threads);
         Language = new LanguageLock(options.Language);
@@ -742,6 +1042,14 @@ public sealed class LiveTranscriber
     public string? Runtime { get; private set; }
     /// <summary>The graphics card the live worker runs on, null on the processor.</summary>
     public string? Device { get; private set; }
+    /// <summary>The faster-whisper model running now ("Large v3 Turbo" for fw-large-v3-turbo), null on whisper.cpp.</summary>
+    public string? FasterWhisperModel { get; private set; }
+    /// <summary>The model live text really runs, in plain words: faster-whisper's own while it runs, else the whisper.cpp model.</summary>
+    public string ModelName => FasterWhisperModel ?? WhisperModels.Get(ModelKey).Name;
+    /// <summary>The Settings line: model, device and the engine that ran ("Large v3 Turbo on the CUDA device 0 (faster-whisper on CUDA)").</summary>
+    public string EngineLine => DeviceName.Engine(Runtime) is { } engine
+        ? Loc.F("engine_on_by", ModelName, DeviceName.Where(Device, OnGpu), engine)
+        : Loc.F("engine_on", ModelName, DeviceName.Where(Device, OnGpu));
     /// <summary>The session's language: the setting, and what Auto detected.</summary>
     public LanguageLock Language { get; }
     /// <summary>Chunks decoded together because live text was behind.</summary>
@@ -838,7 +1146,9 @@ public sealed class LiveTranscriber
         DisposeWorker();
         try { Directory.Delete(_o.TempDir, true); } catch { }
         Log.Info($"live text stop: {Lines.Count} line(s), {Restarts} restart(s), {SkippedSeconds:0} s skipped, {MergedChunks} chunk(s) merged, " +
-                 $"{LoopLinesDropped} repeated line(s) dropped, max lag {MaxLagSeconds:0.0} s, {DroppedBuffers} buffer(s) dropped, " +
+                 $"{LoopLinesDropped} repeated line(s) dropped, {EchoSkipped} echo piece(s) ({EchoSkippedSeconds:0} s) not decoded, " +
+                 $"{EchoUnchecked} mic piece(s) ({EchoUncheckedSeconds:0} s) decoded with the echo check skipped (older than the history), " +
+                 $"max lag {MaxLagSeconds:0.0} s, {DroppedBuffers} buffer(s) dropped, " +
                  $"language {Language.Describe()}, VAD fallbacks {_feeds.Values.Sum(f => f.VadFallbacks)}");
         return Lines;
     }
@@ -878,7 +1188,7 @@ public sealed class LiveTranscriber
 
     /// <summary>
     /// The next chunks to decode: one, or (behind by 8 s or more) the queued chunks of the same source decoded as one
-    /// window; far behind (3 minutes), older speech is skipped with a note. Never a smaller model.
+    /// window; no queued speech is dropped at any lag (since 1.3.3 CatchUp.Take never fills its second list). Never a smaller model.
     /// </summary>
     private List<SpeechChunk>? TakeNext()
     {
@@ -886,6 +1196,7 @@ public sealed class LiveTranscriber
         double lag;
         lock (_lock)
         {
+            DropEchoes();
             if (_pending.Count == 0) return null;
             var now = _o.Clock();
             (batch, skipped) = CatchUp.Take(_pending, now);
@@ -908,6 +1219,49 @@ public sealed class LiveTranscriber
         }
         return batch;
     }
+
+    /// <summary>
+    /// Mic pieces in the queue that only repeat the system audio are dropped before decode (under _lock). A piece older
+    /// than the system audio history is decoded with the check skipped: logged once and counted (EchoUnchecked).
+    /// </summary>
+    private void DropEchoes()
+    {
+        if (!_o.EchoSkip || !_feeds.TryGetValue(LiveSource.Speaker, out var speaker)) return;
+        foreach (var c in _pending.Where(c => c.Source == LiveSource.Mic).ToList())
+        {
+            var verdict = EchoGate.Check(speaker.History, c.Start.TotalSeconds, c.Samples, out var score);
+            if (verdict == EchoVerdict.Unchecked)
+            {
+                if (_echoUnchecked.Add(c.Start.Ticks))
+                {
+                    EchoUnchecked++;
+                    EchoUncheckedSeconds += c.Seconds;
+                    Log.Warn(string.Create(CultureInfo.InvariantCulture,
+                        $"live text: mic piece {c.Start.TotalSeconds:0.0}-{c.End.TotalSeconds:0.0} s is older than the {EchoGate.HistorySeconds:0} s of system audio kept: echo check skipped, decoded (remote speech may make a line twice)"));
+                }
+                continue;
+            }
+            if (verdict != EchoVerdict.Echo) continue;
+            _pending.Remove(c);
+            EchoSkipped++;
+            EchoSkippedSeconds += c.Seconds;
+            Log.Info(string.Create(CultureInfo.InvariantCulture,
+                $"live text: mic piece {c.Start.TotalSeconds:0.0}-{c.End.TotalSeconds:0.0} s follows the system audio (r={score:0.00}): echo, not decoded"));
+        }
+    }
+
+    /// <summary>Mic pieces skipped before decode as an echo of the system audio, and their seconds.</summary>
+    public int EchoSkipped { get; private set; }
+    public double EchoSkippedSeconds { get; private set; }
+
+    /// <summary>Mic pieces decoded without the echo check because the system audio history no longer covered them.</summary>
+    public int EchoUnchecked { get; private set; }
+    public double EchoUncheckedSeconds { get; private set; }
+    private readonly HashSet<long> _echoUnchecked = new();
+
+    /// <summary>Decode time the live worker reported (ms) and the audio seconds it decoded: the replay's decode ms per audio second.</summary>
+    public double DecodeMs { get; private set; }
+    public double DecodedSeconds { get; private set; }
 
     private async Task ProcessAsync(List<SpeechChunk> batch, CancellationToken ct)
     {
@@ -937,9 +1291,12 @@ public sealed class LiveTranscriber
             }
             catch (LiveWorkerCrashedException ex)
             {
+                // a faster-whisper crash keeps the graphics card: LiveEngines picks the next engine (faster-whisper once
+                // more, then whisper.cpp Vulkan, the stated fallback); only a whisper.cpp crash on the card goes to the processor
+                var fasterWhisperCrashed = worker is FallbackLiveWorker { OnFasterWhisper: true };
                 DisposeWorker();
                 Note(chunk.Start, Loc.F("ltn_restart", Span(chunk), ex.Message));
-                if (_config.Gpu)
+                if (_config.Gpu && !fasterWhisperCrashed)
                 {
                     _config = _config with { Gpu = false }; // restart on the processor, like a failed start
                     ReportGpu(Loc.F("gpu_lt_failed", ex.Message));
@@ -948,12 +1305,17 @@ public sealed class LiveTranscriber
                 return;
             }
 
+            // faster-whisper failed piece after piece and whisper.cpp took over inside the worker: engine, model and status follow
+            if (worker is FallbackLiveWorker fb && !string.Equals(fb.Runtime, Runtime, StringComparison.Ordinal)) EngineSwitched(fb);
+
             if (!reply.Ok)
             {
                 Log.Warn($"live text: chunk {id} failed: {reply.Error}");
                 Note(chunk.Start, Loc.F("ltn_failed", Span(chunk), reply.Error));
                 return;
             }
+            DecodeMs += reply.Ms;
+            DecodedSeconds += chunk.Seconds;
             if (detect && reply.Detected is { } detected)
             {
                 var before = Language.Describe();
@@ -1026,6 +1388,7 @@ public sealed class LiveTranscriber
             }
         }
         lock (_lock) _lines.Add(line);
+        if (_kit is not null && !line.IsNote) _kit.Append(line, DateTime.Now - (_o.Clock() - line.Start));
         try { LineAdded?.Invoke(line); } catch (Exception ex) { Log.Error("live line handler", ex); }
     }
 
@@ -1077,16 +1440,32 @@ public sealed class LiveTranscriber
             try
             {
                 SetStatus(Loc.F("live_loading", WhisperModels.Get(cfg.ModelKey).Name, DeviceName.Where(null, cfg.Gpu)));
+                // before our own worker loads, so it is never counted: another engine already on the card is said in the status
+                string? shared = null;
+                if (cfg.Gpu && !_gpuEnginesChecked)
+                {
+                    _gpuEnginesChecked = true;
+                    // the real workers only (whisper.cpp, or faster-whisper with its whisper.cpp fallback); a test fake checks nothing
+                    var real = w is ProcessLiveWorker || w is FallbackLiveWorker;
+                    var probe = _o.GpuEngines ?? (real ? GpuEngines.Others : (Func<IReadOnlyList<string>>?)null);
+                    if (probe is not null && await Task.Run(probe, ct) is { Count: > 0 } others)
+                    {
+                        shared = GpuEngines.Warning(others);
+                        Log.Warn($"live text: other speech engine(s) on the graphics card: {string.Join(", ", others)}");
+                    }
+                }
                 await w.StartAsync(_o.StartTimeout, ct);
                 _worker = w;
                 Runtime = w.Runtime;
-                Device = w.Runtime == nameof(RuntimeLibrary.Vulkan) ? w.Device : null;
-                if (cfg.Gpu && w.Runtime is { } rt && rt != nameof(RuntimeLibrary.Vulkan))
+                Device = Decode.OnGpu(w.Runtime) ? w.Device : null;
+                FasterWhisperModel = (w as FallbackLiveWorker)?.RunningModelName;
+                if (cfg.Gpu && w.Runtime is { } rt && !Decode.OnGpu(rt))
                 {
                     _config = cfg with { Gpu = false };
                     ReportGpu(Loc.F("gpu_lt_unavailable", rt));
                 }
-                SetStatus(Loc.F("live_on", WhisperModels.Get(cfg.ModelKey).Name, DeviceName.Where(Device, w.Runtime == nameof(RuntimeLibrary.Vulkan))));
+                var on = Loc.F("live_on", ModelName, DeviceName.Where(Device, Decode.OnGpu(w.Runtime)));
+                SetStatus(shared is null ? on : $"{on} {shared}");
                 return w;
             }
             catch (OperationCanceledException)
@@ -1150,6 +1529,16 @@ public sealed class LiveTranscriber
     {
         Status = s;
         try { StatusChanged?.Invoke(s); } catch (Exception ex) { Log.Error("live status handler", ex); }
+    }
+
+    /// <summary>The fallback worker changed engine inside (faster-whisper answered pieces with ok:false): the engine, model and status follow it.</summary>
+    private void EngineSwitched(FallbackLiveWorker fb)
+    {
+        Runtime = fb.Runtime;
+        Device = Decode.OnGpu(fb.Runtime) ? fb.Device : null;
+        FasterWhisperModel = fb.RunningModelName;
+        Log.Info($"live text engine now {Runtime ?? "unknown"}{(Device is null ? "" : $", {Device}")}");
+        SetStatus(Loc.F("live_on", ModelName, DeviceName.Where(Device, Decode.OnGpu(Runtime))));
     }
 
     private void DisposeWorker()

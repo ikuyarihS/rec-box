@@ -941,26 +941,23 @@ public sealed class KitSegmenter
 /// <summary>
 /// What live text does when it falls behind: never a smaller model (Tiny turned a Vietnamese meeting into noise).
 /// Queued chunks of one source are decoded together, up to 28 s, which costs Whisper about the same as one
-/// (it always works on 30 s windows); only when it is over 3 minutes behind does it skip to the last minute,
-/// and it says so.
+/// (it always works on 30 s windows). 1.3.3: no speech is ever skipped, at any lag (1.3.2 skipped at 60 s behind and
+/// lost 72 s + 60 s of the 2026-12-04 meeting): every queued piece is kept and decoded later, merged, oldest first,
+/// and the lag is shown.
 /// </summary>
 public static class CatchUp
 {
     public const double MergeLagSeconds = 8;
     public const double MergeMaxSeconds = 28;
     public const double MergeGapSeconds = 1.5;
-    /// <summary>
-    /// Live text this far behind skips the older speech (said on screen and as a note in the text), keeping the last
-    /// <see cref="KeepSeconds"/>. 1.3.0 waited for 180 s, so the 2026-12-01 meeting drifted to 115.5 s behind without
-    /// one skip: text 2 minutes late is no help in a meeting, the full transcript after Stop has every word.
-    /// </summary>
-    public const double SkipLagSeconds = 60;
-    public const double KeepSeconds = 20;
 
     public static string LagText(double lagSeconds) =>
         lagSeconds < 1.5 ? Loc.T("lag_live") : Loc.F("lag_behind", Math.Round(lagSeconds).ToString("0", CultureInfo.InvariantCulture));
 
-    /// <summary>Takes the next chunks to decode as one (one source, in order) and those skipped; pending is changed in place.</summary>
+    /// <summary>
+    /// Takes the next chunks to decode as one (one source, in order); pending is changed in place. Skipped is always
+    /// empty since 1.3.3 (kept for callers): nothing is dropped at any lag, the queue is decoded later.
+    /// </summary>
     public static (List<SpeechChunk> Batch, List<SpeechChunk> Skipped) Take(List<SpeechChunk> pending, TimeSpan now)
     {
         var batch = new List<SpeechChunk>();
@@ -968,13 +965,6 @@ public static class CatchUp
         if (pending.Count == 0) return (batch, skipped);
         pending.Sort((a, b) => a.End.CompareTo(b.End));
         var lag = (now - pending[0].End).TotalSeconds;
-        if (lag >= SkipLagSeconds)
-        {
-            var keepFrom = now - TimeSpan.FromSeconds(KeepSeconds);
-            skipped = pending.Take(pending.Count - 1).Where(c => c.End < keepFrom).ToList();
-            foreach (var s in skipped) pending.Remove(s);
-            lag = (now - pending[0].End).TotalSeconds;
-        }
         var first = pending[0];
         pending.RemoveAt(0);
         batch.Add(first);

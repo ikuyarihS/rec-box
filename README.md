@@ -119,7 +119,8 @@ cores and AVX2. It picks for the full transcript and for live text separately, a
   card runs once on the processor; after that the faster of the two is kept.
 - Auto never uses a larger model than it picked for the PC. If its pick is not downloaded, a smaller downloaded
   model fills in down to Small (Settings says which); otherwise the pick is downloaded.
-- Whisper runs below normal priority with one physical core left free, so the recording never waits for it.
+- The transcript after Stop runs below normal priority with one physical core left free, so the recording never
+  waits for it. Live text runs at normal priority (1.3.3): below normal, a busy browser or screen share starved it.
 - On the graphics card the transcript after Stop cuts speech like live text (Silero, pauses of 0.45 s, pieces of
   at most 8 s); on the processor it decodes windows of up to 30 s (4 times fewer passes).
 - Rows marked estimate are not measured; Auto adapts to what it measures, and you can always pick a model yourself.
@@ -169,7 +170,7 @@ down (or press **Jump to latest**). **Copy all** copies the lines; **Translate t
   why; a change applies from the next piece of speech, and the transcript after Stop uses the language at Stop.
   Both are saved in `session.json` and `live-transcript.json`.
 - How it works: the captured audio is turned into 16 kHz mono and cut where people pause (Silero voice detection,
-  pieces of 2 to 8 s; loudness if Silero cannot run), and each piece goes to one live worker process
+  pauses of 0.35 s, pieces of 1.5 to about 4 s; loudness if Silero cannot run), and each piece goes to one live worker process
   (`RecBox.exe --live-worker`) that keeps the model loaded. If that process crashes it is started again (after 3
   crashes in a minute live text stops and says so).
 - Every line goes through the same filters as the transcript: Whisper's tags (`[Music]`) and stock phrases
@@ -179,10 +180,14 @@ down (or press **Jump to latest**). **Copy all** copies the lines; **Translate t
   names instead of You and Others, and names from the brief that speech recognition splits or misspells ("Flow 3D")
   are written the brief's way ("Floor3D"). The same names go into `session.json` (`speakers`) at Stop, so the saved
   `live-transcript.txt` / `.json`, `transcript.md` / `.srt` and a later Transcribe again use them too.
+- While live text runs, `live-kit.txt` in the recording folder gets one line per live line in the meeting kit's
+  format, `[HH:MM:SS] [Remote]|[Me]|[Me?echo] text` (wall clock of the line's start), appended and flushed per
+  line, never rewritten, so the kit's coaching monitor tails a RecBox recording unchanged. `session.json` lists it.
 - Device changes and catch-ups appear as notes in the live text (and the coach sees them as RecBox notes).
-- Falling behind never switches to a smaller model: 8 s or more behind, the queued speech of one source is decoded
-  together (up to 28 s at once, about the cost of one piece); only more than 3 minutes behind does it skip to the
-  last minute and write a note. The recording itself is never slowed: live text only gets a copy of the audio.
+- Falling behind never switches to a smaller model and never skips speech, at any lag: 8 s or more behind, the
+  queued speech of one source is decoded together (up to 28 s at once, about the cost of one piece), and every
+  queued piece is decoded later; the status line says how far behind it is. The recording itself is never slowed:
+  live text only gets a copy of the audio.
 - When you press Stop, `live-transcript.txt` and `live-transcript.json` (start and end seconds, source `mic`,
   `speaker` or `note`) are saved in the recording's folder. The full `transcript.md` still runs after Stop as
   before; it is the more accurate one.
@@ -421,7 +426,10 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 ## Known limits
 
 - Live text is less accurate than the transcript after Stop (short pieces, no context between them), and a word cut
-  at an 8 s piece boundary can be lost. Its times follow the recording clock and can be off by a fraction of a second.
+  at a piece boundary (about every 4 s) can be lost. Its times follow the recording clock and can be off by a fraction of a second.
+- The echo check before decode keeps the last 2 minutes of system audio. When live text is further behind, a queued
+  mic piece has no system audio left to compare: the check is skipped for it (logged, counted in the stop line of
+  the log), it is decoded, and remote speech can then make a line twice.
 - After a Windows logoff or restart during a recording, the recording is saved first; the live text keeps only
   what was transcribed by then.
 - A settings file from 1.0.x keeps the model you had chosen; pick Auto in Settings to let RecBox choose.
@@ -441,6 +449,43 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.3: Live text at the meeting kit's speed. Cause of the 1.3.2 lag (3-77 s on 2026-12-04): pieces cut only after
+  8 s, remote speech decoded twice (the mic hears the speakers; the echo tag came after decode), one serial queue,
+  and the live worker below normal priority on a busy GPU. Now: cuts at a 0.35 s pause or at most about 4 s; a mic
+  piece that follows the system audio of the same moment is skipped before decode (the owner's own speech still
+  makes a line); the live worker runs at normal priority. No lost live speech: 1.3.2 skipped speech at 60 s behind
+  (72 s and 60 s were lost on 2026-12-04); live text now keeps every queued piece at any lag, decodes queued
+  pieces together (oldest first) and says the lag in the status line; the "skipped to catch up" note is gone.
+  Live text keeps the quantized Large v3 Turbo (q5_0, 574 MB) on Vulkan; the whisper.cpp CUDA build was tried and
+  left out (its CUDA 12 runtime is not on the PC, and its package adds about 285 MB). New `live-kit.txt` (kit format,
+  see Live text). A second speech engine already
+  on the graphics card is said in the live status, in the UI language. Unit tests cover the echo check, the 4 s
+  cuts, the kit line format, catch-up at any lag and the live model choice.
+  GPU load (also 1.3.3): on 2026-12-04 live text kept the RTX 3060 busy almost all the time, because whisper.cpp
+  pads every piece to a 30 s window (a 4 s piece cost a 30 s encode) and remote speech was decoded twice. Live text
+  now sets whisper.cpp's audio context per piece to the piece's length plus a margin (1500 = 30 s, about 50 per
+  second), so a short piece no longer costs a 30 s encode; a piece whose reduced decode comes back empty or with a
+  jump in the no-speech score is decoded once more with the full window. The transcript after Stop keeps the full
+  30 s window. The live worker now really runs at normal priority (the first 1.3.3 builds still lowered it from
+  inside the worker); the transcript worker after Stop stays below normal. `tools/run-hidden.ps1` holds a replay
+  only while another RecBox live worker or replay, or the meeting kit (python live.py), runs; browsers and local
+  AI servers on the card no longer block it. `--replay` samples nvidia-smi `utilization.gpu` every second (hidden,
+  killed after 3 s when slow) and writes `gpuBusyAvg`, `gpuBusyP95` and `decodeMsPerAudioSecond` to
+  `replay-pc.json` and its log; without nvidia-smi they read "unmeasured", never 0. The GPU warning in the live
+  status now comes from the translated texts like every other status line.
+  Live text engine (also 1.3.3): the 1x replay of 2026-12-04 on whisper.cpp still lagged (median 18.6 s, 95 % 64.7 s)
+  while the GPU sat idle about 90 % of the time (average 10.4 % busy): whisper.cpp itself needed 0.68 s of decode per
+  second of audio. When Python with faster-whisper and ctranslate2 and a CTranslate2 model folder are on the PC
+  (looked up in `RECBOX_FW_PYTHON` / `RECBOX_FW_MODEL`, then `E:\Programs\Python\Python312`, the per-user Python 3.11
+  to 3.13, and `D:\models\fw-large-v3-turbo` or `E:\models\fw-large-v3-turbo`), live text now runs on faster-whisper
+  (int8_float16 on CUDA, the meeting kit's engine and decode settings) in a hidden python worker with the same echo
+  check, catch-up, `live-kit.txt` and lines. Nothing is installed; `RECBOX_FW_OFF=1` forces whisper.cpp. whisper.cpp on
+  Vulkan stays the fallback: when faster-whisper does not start or crashes twice, whisper.cpp takes over (a piece
+  that was being decoded when the worker crashed becomes a "could not transcribe" note, as before); when faster-whisper
+  answers the same piece with an error 3 times in a row, whisper.cpp takes over and decodes that piece again.
+  whisper.cpp live text now uses greedy sampling. Settings names the engine and the model that really run ("Large v3
+  Turbo on the CUDA device 0 (faster-whisper on CUDA)"); the status line names the model and the device. The
+  faster-whisper worker logs encode and decode time per piece; the whisper.cpp worker logs them as one number.
 - 1.3.2: "Check now" pressed while the start-up check is still downloading an update waits for that check
   instead of starting a second one (1.3.0 and 1.3.1 showed "Could not reach the update server" although the download
   worked); a downloaded update is not checked again; another update holding the lock says so. The Updates card shows a

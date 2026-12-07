@@ -339,6 +339,10 @@ public static class Strings
         ("where_cpu", "the processor", "bộ xử lý"),
         ("where_cpu_cores", "the processor ({0} cores)", "bộ xử lý ({0} nhân)"),
         ("engine_on", "{0} on {1}", "{0} trên {1}"),
+        ("engine_on_by", "{0} on {1} ({2})", "{0} trên {1} ({2})"),
+        ("engine_fw_cuda", "faster-whisper on CUDA", "faster-whisper trên CUDA"),
+        ("engine_cpp_gpu", "whisper.cpp on {0}", "whisper.cpp trên {0}"),
+        ("engine_cpp_cpu", "whisper.cpp on CPU", "whisper.cpp trên CPU"),
         ("lag_live", "Live", "Trực tiếp"),
         ("lag_behind", "~{0} s behind", "chậm ~{0} giây"),
         ("lag_off", "Off", "Tắt"),
@@ -349,7 +353,10 @@ public static class Strings
         ("live_loading", "Live text: loading {0} on {1}", "Phụ đề trực tiếp: đang nạp {0} trên {1}"),
         ("live_text_is", "Live text: {0}", "Phụ đề trực tiếp: {0}"),
         ("live_stopped_error", "Live text stopped: {0}. The recording goes on.", "Phụ đề trực tiếp đã dừng: {0}. Việc ghi âm vẫn tiếp tục."),
+        // retired in 1.3.3 (CatchUp never skips speech at any lag, so no live text path shows it): kept so the key still resolves
         ("live_far_behind", "Far behind ({0}): skipped {1} s of speech to catch up", "Chậm nhiều ({0}): bỏ qua {1} giây lời nói để bắt kịp"),
+        // GpuEngines.Warning (LiveTranscription.cs) reads this key; {0} = the other engines on the card
+        ("gpu_engine_shared", "- a second speech engine already runs on the graphics card ({0}): two models share its memory, live text may lag.", "- có bộ nhận dạng giọng nói khác đang chạy trên card đồ họa ({0}): hai mô hình dùng chung bộ nhớ, phụ đề trực tiếp có thể bị chậm."),
         ("live_catching_up", "Catching up ({0}): {1} pieces of speech decoded together", "Đang bắt kịp ({0}): giải mã {1} đoạn lời nói cùng lúc"),
         ("live_crashed_stop", "Live text stopped: the speech engine crashed {0} times in a minute ({1}). The recording goes on, and the full transcript still runs after Stop.", "Phụ đề trực tiếp đã dừng: bộ nhận dạng giọng nói bị lỗi {0} lần trong một phút ({1}). Việc ghi âm vẫn tiếp tục, và bản chép lời đầy đủ vẫn chạy sau khi Dừng."),
         ("live_crashed_restarted", "Live text: the speech engine crashed and was restarted ({0})", "Phụ đề trực tiếp: bộ nhận dạng giọng nói bị lỗi và đã được khởi động lại ({0})"),

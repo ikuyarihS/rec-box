@@ -602,7 +602,7 @@ public partial class MainViewModel : ObservableObject
             liveSettings.WhisperModel = WhisperModels.AutoKey;
             var live = ModelPicker.Plan(liveSettings, hw, TranscriptionUse.Live, _ => true);
             LiveEngineText = _liveRun.Current is { } running
-                ? Loc.F("engine_on", WhisperModels.Get(running.ModelKey).Name, DeviceName.Where(running.Device, running.OnGpu))
+                ? running.EngineLine
                 : Loc.F("engine_on", live.Model.Name, Where(live.Gpu, hw));
         }
         catch (Exception ex)
@@ -826,6 +826,8 @@ public partial class MainViewModel : ObservableObject
                 Vad = vad,
                 Translate = () => _liveTranslateFlag,
                 Clock = () => session.Elapsed,
+                // the kit's rolling transcript beside the recording, so the coaching monitor tails it unchanged
+                KitFile = System.IO.Path.Combine(session.Directory, KitTranscript.FileName),
             });
             live.LineAdded += l =>
             {
@@ -848,7 +850,7 @@ public partial class MainViewModel : ObservableObject
             {
                 if (!ReferenceEquals(_liveRun.Current, live)) return;
                 LiveStatus = s;
-                LiveEngineText = Loc.F("engine_on", WhisperModels.Get(live.ModelKey).Name, DeviceName.Where(live.Device, live.OnGpu));
+                LiveEngineText = live.EngineLine;
             });
             live.LanguageChanged += d => dispatcher?.BeginInvoke(() =>
             {
@@ -922,6 +924,11 @@ public partial class MainViewModel : ObservableObject
                 manifest.Files.RemoveAll(f => f.Name.StartsWith("live-transcript.", StringComparison.Ordinal));
                 manifest.Files.Add(new FileEntry { Name = files[0], Description = "live text written while recording, with time and speaker (You / Others)" + (translated ? $", each line's {TranslateTargets.EnglishName(translateTo!)} translation under it" : "") });
                 manifest.Files.Add(new FileEntry { Name = files[1], Description = "same live text with start/end/shown seconds, source (mic, speaker, note), echo tag and language" + (translated ? ", plus each line's translation" : "") });
+                if (System.IO.File.Exists(System.IO.Path.Combine(dir, KitTranscript.FileName)))
+                {
+                    manifest.Files.RemoveAll(f => f.Name == KitTranscript.FileName);
+                    manifest.Files.Add(new FileEntry { Name = KitTranscript.FileName, Description = "live text in the meeting kit's format, appended and flushed per line while recording: \"[HH:MM:SS] [Remote]|[Me]|[Me?echo] text\" at the wall clock" });
+                }
                 manifest.Language ??= new LanguageInfo();
                 manifest.Language.Detected = live.LanguageDetected;
             }

@@ -77,6 +77,7 @@ public static class RuntimePicker
         var list = new List<RuntimeLibrary>();
         if (avx && avx2 && fma)
         {
+            // Vulkan is the only GPU build (1.3.3 round 2: the CUDA build was removed, its libraries never load here)
             if (useGpu) list.Add(RuntimeLibrary.Vulkan);
             list.Add(RuntimeLibrary.Cpu);
         }
@@ -114,23 +115,40 @@ public static class MemoryGuard
     }
 }
 
-/// <summary>Worker processes run below normal priority: recording (capture threads, disk writes) always wins.</summary>
+/// <summary>
+/// The after-Stop transcript worker and the speech detector run below normal priority: recording (capture threads,
+/// disk writes) always wins. The live worker runs at normal priority (1.3.3): below normal, a busy browser or screen
+/// share starved its decode and live text fell 30-70 s behind.
+/// </summary>
 public static class WorkerPriority
 {
+    /// <summary>The priority class of a worker: Normal for the live worker, BelowNormal for every other worker.</summary>
+    public static ProcessPriorityClass For(bool live) => live ? ProcessPriorityClass.Normal : ProcessPriorityClass.BelowNormal;
+
     public static void Lower(Process p)
     {
         try { p.PriorityClass = ProcessPriorityClass.BelowNormal; }
         catch (Exception ex) { Log.Warn($"could not lower the priority of worker {SafeId(p)}: {ex.Message}"); }
     }
 
-    public static void LowerSelf()
+    public static void LowerSelf() => SetSelf(For(live: false));
+
+    /// <summary>
+    /// The live worker sets itself to Normal (never lowers itself): also when the process that started it runs below
+    /// normal, which Windows passes on to a child. Returns the class it reads back (null when it could not be set).
+    /// </summary>
+    public static ProcessPriorityClass? NormalSelf() => SetSelf(For(live: true));
+
+    private static ProcessPriorityClass? SetSelf(ProcessPriorityClass c)
     {
         try
         {
             using var self = Process.GetCurrentProcess();
-            self.PriorityClass = ProcessPriorityClass.BelowNormal;
+            self.PriorityClass = c;
+            self.Refresh();
+            return self.PriorityClass;
         }
-        catch { }
+        catch { return null; }
     }
 
     private static int SafeId(Process p)
@@ -168,6 +186,48 @@ public sealed class WorkerResult
     public List<List<WorkerSegment>> Tracks { get; set; } = new();
 }
 
+/// <summary>
+/// whisper.cpp's audio context for one live piece (1.3.3 round 3). whisper.cpp pads every input to a 30 s window
+/// (1500 encoder frames, 50 per second) and encodes all of it, so a 4 s live piece cost a full 30 s encode. Live text
+/// sets the context to the piece's length plus a 1 s margin, rounded up to steps of 256 frames (about 5.1 s) so a few
+/// processors serve every length. Live text only: the after-Stop transcript keeps the full window.
+/// </summary>
+public static class LiveAudioContext
+{
+    /// <summary>The full window: 30 s, what whisper.cpp encodes when nothing is set.</summary>
+    public const int Full = 1500;
+    public const int FramesPerSecond = 50;
+    /// <summary>Margin past the piece's end, in encoder frames (1 s).</summary>
+    public const int MarginFrames = 50;
+    /// <summary>Contexts come in these steps: 256, 512, 768, 1024, 1280, then the full 1500.</summary>
+    public const int Step = 256;
+    /// <summary>Processors the live worker keeps at once (each holds a whisper.cpp state in the card's memory).</summary>
+    public const int MaxProcessors = 4;
+
+    /// <summary>The audio context for a piece of <paramref name="seconds"/>: its frames plus the margin, rounded up to a step, at most Full.</summary>
+    public static int For(double seconds)
+    {
+        if (double.IsNaN(seconds) || seconds <= 0) return Step;
+        if (seconds >= 30) return Full;
+        var need = (int)Math.Ceiling(seconds * FramesPerSecond) + MarginFrames;
+        var ctx = (need + Step - 1) / Step * Step;
+        return ctx >= Full ? Full : ctx;
+    }
+
+    /// <summary>
+    /// The quality guard: the reduced decode came back with no text, or a segment's no-speech probability at or above
+    /// Whisper's no-speech threshold (0.6). The piece is then decoded again with the full window, once.
+    /// </summary>
+    public static bool NeedsFullWindow(IReadOnlyList<WorkerSegment> segments) =>
+        segments.Count == 0
+        || segments.All(s => string.IsNullOrWhiteSpace(s.Text))
+        || segments.Any(s => s.NoSpeech >= Decode.NoSpeechThreshold);
+
+    public static string Describe() =>
+        $"{FramesPerSecond} frames per second of the piece + {MarginFrames}, in steps of {Step} (a 4 s piece: {For(4)} of {Full}); " +
+        $"an empty or no-speech decode is decoded again with the full {Full}, once";
+}
+
 /// <summary>The worker's decode settings, the owner's meeting kit carried over to whisper.cpp.</summary>
 public static class Decode
 {
@@ -199,6 +259,32 @@ public static class Decode
         if (threads > 0) b = b.WithThreads(threads);
         return b;
     }
+
+    /// <summary>
+    /// Live text on whisper.cpp (1.3.3 round 4b): greedy and no temperature fallback. The 1x replay of 2026-12-04 spent
+    /// 683.6 ms of decode per audio second with the GPU idle about 90 % of the time: beam 5 and up to 5 fallback decodes
+    /// per piece are whisper.cpp's per-token CPU loop, not GPU work. The transcript after Stop keeps Configure.
+    /// </summary>
+    public static WhisperProcessorBuilder ConfigureLive(WhisperProcessorBuilder b, string language, bool translate, int threads)
+    {
+        b = b.WithLanguage(language)
+            .WithNoContext()
+            .WithTemperature(0f)
+            .WithTemperatureInc(0f)
+            .WithNoSpeechThreshold(NoSpeechThreshold)
+            .WithLogProbThreshold(LogprobThreshold)
+            .WithEntropyThreshold(EntropyThreshold)
+            .WithSuppressRegex(SuppressTokens)
+            .WithProbabilities()
+            .WithGreedySamplingStrategy(_ => { });
+        if (translate) b = b.WithTranslate();
+        if (threads > 0) b = b.WithThreads(threads);
+        return b;
+    }
+
+    public static string DescribeLive() =>
+        $"whisper.cpp greedy, no temperature fallback, no previous-text prompt, no_speech {NoSpeechThreshold}, logprob {LogprobThreshold}, " +
+        $"entropy {EntropyThreshold}, bracket tags suppressed";
 
     public static string Describe(bool beam) =>
         $"{(beam ? $"beam {BeamSize}" : "greedy")}, no previous-text prompt, temperature 0 +{TemperatureStep}, no_speech {NoSpeechThreshold}, " +
@@ -244,6 +330,18 @@ public static class Decode
         device = pick.Describe();
         Log.Info($"graphics device chosen: {device}");
         return new WhisperFactoryOptions { UseGpu = true, GpuDevice = pick.Index };
+    }
+
+    /// <summary>The engines that run on the graphics card: whisper.cpp Vulkan, and the faster-whisper live worker (CUDA).</summary>
+    public static bool OnGpu(string? runtime) =>
+        runtime is nameof(RuntimeLibrary.Vulkan)
+        || (runtime is not null && runtime.StartsWith(FasterWhisperLive.Runtime, StringComparison.Ordinal));
+
+    /// <summary>Loads the model on the card Vulkan picked (or the processor).</summary>
+    public static WhisperFactory Load(string model, bool gpu, out string? device)
+    {
+        var options = Options(gpu, out device);
+        return WhisperFactory.FromPath(model, options);
     }
 
     /// <summary>A WAV file as 16 kHz mono float (the 16 kHz copies already are; anything else is converted).</summary>
@@ -576,7 +674,9 @@ public static class TranscriptionWorker
     public static int RunLive(string[] args)
     {
         Log.RedirectToConsole();
-        WorkerPriority.LowerSelf();
+        // normal priority (1.3.3 round 3): the parent sets Normal after Start; the worker no longer lowers itself after that
+        var priority = WorkerPriority.NormalSelf();
+        Log.Info($"live worker priority: {(priority?.ToString() ?? "unknown (could not set Normal)")}");
         string? model = null;
         string runtime = "cpu", language = "auto";
         int parent = 0, threads = 0;
@@ -617,16 +717,46 @@ public static class TranscriptionWorker
             var gpu = runtime == "gpu";
             IReadOnlyList<RuntimeLibrary> order = runtime == "noavx" ? new[] { RuntimeLibrary.CpuNoAvx } : RuntimePicker.ForThisPc(gpu);
             RuntimeOptions.RuntimeLibraryOrder = order.ToList();
+            Log.Info($"live worker runtime order: {string.Join(" -> ", order)}");
             using var nativeLog = LogProvider.AddLogger((level, message) =>
             {
                 if (!string.IsNullOrWhiteSpace(message)) Console.Error.WriteLine($"whisper {level}: {message.TrimEnd()}");
             });
-            var options = Decode.Options(gpu, out var device);
-            using var factory = WhisperFactory.FromPath(model, options);
+            using var factory = Decode.Load(model, gpu, out var device);
             var runtimeName = RuntimeOptions.LoadedLibrary?.ToString();
-            var onGpu = runtimeName == nameof(RuntimeLibrary.Vulkan);
-            Log.Info($"live worker runtime {runtimeName ?? "unknown"}{(onGpu && device is not null ? $" on {device}" : "")}; decode: {Decode.Describe(onGpu)}");
+            var onGpu = Decode.OnGpu(runtimeName);
+            Log.Info($"live worker runtime {runtimeName ?? "unknown"}{(onGpu && device is not null ? $" on {device}" : "")}; decode: {Decode.DescribeLive()}");
             using var detector = factory.CreateBuilder().WithLanguageDetection().WithThreads(Math.Max(1, threads)).Build();
+            Log.Info($"live worker audio context: {LiveAudioContext.Describe()}");
+
+            // one processor per language, translate flag and audio context; at most MaxProcessors (each holds a
+            // whisper.cpp state on the card), the least recently used is disposed first
+            var used = new List<string>();
+            WhisperProcessor ProcessorFor(string lang, bool translate, int ctx)
+            {
+                var key = $"{lang}|{translate}|{ctx}";
+                if (processors.TryGetValue(key, out var pr))
+                {
+                    used.Remove(key);
+                    used.Add(key);
+                    return pr;
+                }
+                while (processors.Count >= LiveAudioContext.MaxProcessors && used.Count > 0)
+                {
+                    var old = used[0];
+                    used.RemoveAt(0);
+                    if (processors.Remove(old, out var gone))
+                    {
+                        try { gone.Dispose(); } catch { }
+                    }
+                }
+                var b = Decode.ConfigureLive(factory.CreateBuilder(), lang, translate, threads);
+                if (ctx < LiveAudioContext.Full) b = b.WithAudioContextSize(ctx);
+                processors[key] = pr = b.Build();
+                used.Add(key);
+                return pr;
+            }
+
             Tagged("@ready", new LiveReady { Ok = true, Runtime = runtimeName, Device = onGpu ? device : null });
 
             string? line;
@@ -643,24 +773,44 @@ public static class TranscriptionWorker
                 if (req is null) continue;
                 var reply = new LiveReply { Id = req.Id };
                 var sw = Stopwatch.StartNew();
+                long readMs = 0, detectMs = 0, setupMs = 0, decodeMs = 0, retryMs = 0;
+                double pieceSeconds = 0;
                 try
                 {
                     var samples = Decode.ReadWav(req.Input);
+                    readMs = sw.ElapsedMilliseconds;
                     var spec = string.IsNullOrWhiteSpace(req.Language) ? language : req.Language!;
                     var lang = spec;
                     if (req.Detect || Languages.IsAuto(spec) || Languages.IsMixed(spec))
                     {
+                        var td = sw.ElapsedMilliseconds;
                         var (d, p) = Detect(detector, samples);
+                        detectMs = sw.ElapsedMilliseconds - td;
                         reply.LanguageProbability = p;
                         reply.Detected = d;
                         if (Languages.IsMixed(spec)) lang = Languages.ChooseMixed(spec, d, p);
                         else if (Languages.IsAuto(spec)) lang = d ?? "en";
                     }
                     reply.Language = lang;
-                    var key = $"{lang}|{req.Translate}";
-                    if (!processors.TryGetValue(key, out var processor))
-                        processors[key] = processor = Decode.Configure(factory.CreateBuilder(), onGpu, lang, req.Translate, threads).Build();
-                    reply.Segments = processor.ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList();
+                    // the audio context follows the piece (a 4 s piece no longer costs a 30 s encode); a decode with
+                    // the reduced context that comes back empty or says "no speech" is decoded again with the full window, once
+                    var seconds = samples.Length / (double)KitSegmenter.Rate;
+                    pieceSeconds = seconds;
+                    var ctx = LiveAudioContext.For(seconds);
+                    var ts = sw.ElapsedMilliseconds;
+                    var processor = ProcessorFor(lang, req.Translate, ctx);
+                    setupMs = sw.ElapsedMilliseconds - ts;
+                    var segments = processor.ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList();
+                    decodeMs = sw.ElapsedMilliseconds - ts - setupMs;
+                    if (ctx < LiveAudioContext.Full && LiveAudioContext.NeedsFullWindow(segments))
+                    {
+                        Log.Info(string.Create(CultureInfo.InvariantCulture,
+                            $"live worker: piece {req.Id} ({seconds:0.0} s) with audio context {ctx} came back {(segments.Count == 0 || segments.All(s => string.IsNullOrWhiteSpace(s.Text)) ? "empty" : "as no speech")}: decoded again with the full window"));
+                        var tr = sw.ElapsedMilliseconds;
+                        segments = ProcessorFor(lang, req.Translate, LiveAudioContext.Full).ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList();
+                        retryMs = sw.ElapsedMilliseconds - tr;
+                    }
+                    reply.Segments = segments;
                     reply.Ok = true;
                 }
                 catch (Exception ex)
@@ -668,6 +818,8 @@ public static class TranscriptionWorker
                     reply.Error = ex.Message;
                 }
                 reply.Ms = sw.ElapsedMilliseconds;
+                // where the decode time goes, per piece (round 4b step 1): language detection is one full 30 s encode
+                Log.Info(LivePieceTiming.Format(req.Id, pieceSeconds, reply.Ms, readMs, detectMs, setupMs, decodeMs, retryMs, Decode.DescribeLive()));
                 Tagged("@live", reply);
             }
             Log.Info("live worker: input closed, done");
