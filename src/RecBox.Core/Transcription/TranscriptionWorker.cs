@@ -223,6 +223,53 @@ public static class LiveAudioContext
         || segments.All(s => string.IsNullOrWhiteSpace(s.Text))
         || segments.Any(s => s.NoSpeech >= Decode.NoSpeechThreshold);
 
+    /// <summary>One live decode with the quality guard: what came back, why it was decoded again (null: it was not), the time of each pass.</summary>
+    public sealed record GuardedDecode(List<WorkerSegment> Segments, string? Retry, long FirstMs, long RetryMs);
+
+    /// <summary>
+    /// Decodes with <paramref name="ctx"/>. A reduced decode that comes back empty, says "no speech" or THROWS (1.3.4
+    /// round d, r2 NOTE 4) is decoded once more with the full window before the piece is reported failed. A full-window
+    /// decode that throws is not retried (the error stands, ok:false).
+    /// </summary>
+    public static GuardedDecode DecodeGuarded(int ctx, Func<int, List<WorkerSegment>> decode)
+    {
+        var sw = Stopwatch.StartNew();
+        if (ctx >= Full) return new GuardedDecode(decode(Full), null, sw.ElapsedMilliseconds, 0);
+        string? why = null;
+        List<WorkerSegment> segments;
+        try
+        {
+            segments = decode(ctx);
+            if (NeedsFullWindow(segments))
+                why = segments.Count == 0 || segments.All(s => string.IsNullOrWhiteSpace(s.Text)) ? "came back empty" : "came back as no speech";
+        }
+        catch (Exception ex)
+        {
+            segments = new List<WorkerSegment>();
+            why = $"failed ({ex.Message})";
+        }
+        var first = sw.ElapsedMilliseconds;
+        if (why == null) return new GuardedDecode(segments, null, first, 0);
+        segments = decode(Full);
+        return new GuardedDecode(segments, why, first, sw.ElapsedMilliseconds - first);
+    }
+
+    /// <summary>
+    /// r2 NOTE 6: the live worker holds up to <see cref="MaxProcessors"/> whisper.cpp states on the card. A new state that
+    /// fails to build (the card's memory full) frees every held state and is built once more; with nothing held the error stands.
+    /// </summary>
+    public static T BuildFreeingOnFailure<T>(Func<T> build, Func<int> freeAll, Action<string> log)
+    {
+        try { return build(); }
+        catch (Exception ex)
+        {
+            var freed = freeAll();
+            if (freed == 0) throw;
+            log($"live worker: a new whisper state failed ({ex.Message}): freed {freed} held state(s) and built it again");
+            return build();
+        }
+    }
+
     public static string Describe() =>
         $"{FramesPerSecond} frames per second of the piece + {MarginFrames}, in steps of {Step} (a 4 s piece: {For(4)} of {Full}); " +
         $"an empty or no-speech decode is decoded again with the full {Full}, once";
@@ -752,7 +799,17 @@ public static class TranscriptionWorker
                 }
                 var b = Decode.ConfigureLive(factory.CreateBuilder(), lang, translate, threads);
                 if (ctx < LiveAudioContext.Full) b = b.WithAudioContextSize(ctx);
-                processors[key] = pr = b.Build();
+                processors[key] = pr = LiveAudioContext.BuildFreeingOnFailure<WhisperProcessor>(() => b.Build(), () =>
+                {
+                    var n = processors.Count;
+                    foreach (var held in processors.Values)
+                    {
+                        try { held.Dispose(); } catch { }
+                    }
+                    processors.Clear();
+                    used.Clear();
+                    return n;
+                }, m => Log.Info(m));
                 used.Add(key);
                 return pr;
             }
@@ -800,16 +857,17 @@ public static class TranscriptionWorker
                     var ts = sw.ElapsedMilliseconds;
                     var processor = ProcessorFor(lang, req.Translate, ctx);
                     setupMs = sw.ElapsedMilliseconds - ts;
-                    var segments = processor.ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList();
-                    decodeMs = sw.ElapsedMilliseconds - ts - setupMs;
-                    if (ctx < LiveAudioContext.Full && LiveAudioContext.NeedsFullWindow(segments))
+                    // a reduced decode that throws is decoded again with the full window too (r2 NOTE 4), before ok:false
+                    var guarded = LiveAudioContext.DecodeGuarded(ctx, c =>
+                        (c == ctx ? processor : ProcessorFor(lang, req.Translate, c)).ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList());
+                    decodeMs = guarded.FirstMs;
+                    if (guarded.Retry is { } why)
                     {
                         Log.Info(string.Create(CultureInfo.InvariantCulture,
-                            $"live worker: piece {req.Id} ({seconds:0.0} s) with audio context {ctx} came back {(segments.Count == 0 || segments.All(s => string.IsNullOrWhiteSpace(s.Text)) ? "empty" : "as no speech")}: decoded again with the full window"));
-                        var tr = sw.ElapsedMilliseconds;
-                        segments = ProcessorFor(lang, req.Translate, LiveAudioContext.Full).ProcessAsync(samples).ToBlockingEnumerable().Select(s => Decode.Segment(s)).ToList();
-                        retryMs = sw.ElapsedMilliseconds - tr;
+                            $"live worker: piece {req.Id} ({seconds:0.0} s) with audio context {ctx} {why}: decoded again with the full window"));
+                        retryMs = guarded.RetryMs;
                     }
+                    var segments = guarded.Segments;
                     reply.Segments = segments;
                     reply.Ok = true;
                 }

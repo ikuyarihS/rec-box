@@ -88,19 +88,69 @@ public static class FasterWhisperLive
         }
     }
 
+    /// <summary>The file holds exactly these bytes (a script changed on disk is written again before it runs).</summary>
+    private static bool SameContent(string path, byte[] bytes)
+    {
+        try { return File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>
+    /// Scripts of other versions older than a day are removed (one file per version would pile up in temp). The age is
+    /// read again right before each delete, and a RecBox that reuses its script touches it first (see ScriptFile), so
+    /// a script another version is about to run is never removed (1.3.4 round d, NOTE 5). Returns how many went.
+    /// </summary>
+    public static int RemoveStaleScripts(string dir, string keep, DateTime nowUtc)
+    {
+        var removed = 0;
+        var cutoff = nowUtc.AddDays(-1);
+        try
+        {
+            foreach (var old in Directory.EnumerateFiles(dir, "recbox-fw-*-live.py").ToList())
+            {
+                if (string.Equals(Path.GetFullPath(old), Path.GetFullPath(keep), StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    // the age as it is now, right before the delete (another RecBox may have touched it since the listing)
+                    var info = new FileInfo(old);
+                    if (!info.Exists || info.LastWriteTimeUtc >= cutoff) continue;
+                    // gate 134d NOTE 3: a read-only old script would otherwise stay in temp forever
+                    if (info.IsReadOnly) info.IsReadOnly = false;
+                    info.Delete();
+                    removed++;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return removed;
+    }
+
     /// <summary>The worker script, written once per content to the temp folder (name carries its hash).</summary>
-    public static string ScriptFile()
+    public static string ScriptFile() => ScriptFile(Path.GetTempPath());
+
+    /// <summary>The worker script in <paramref name="dir"/> (tests use their own folder, never the real temp).</summary>
+    public static string ScriptFile(string dir)
     {
         var bytes = Encoding.UTF8.GetBytes(Script);
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))[..12];
         // the name ends in "live.py": tools/run-hidden.ps1 counts python running live.py as a speech job on the card,
         // so a replay never starts beside RecBox live text on faster-whisper
-        var path = Path.Combine(Path.GetTempPath(), $"recbox-fw-{hash}-live.py");
-        if (!File.Exists(path))
+        var path = Path.Combine(dir, $"recbox-fw-{hash}-live.py");
+        RemoveStaleScripts(dir, path, DateTime.UtcNow);
+        if (!File.Exists(path) || !SameContent(path, bytes))
         {
             var tmp = path + "." + Environment.ProcessId + ".tmp";
             File.WriteAllBytes(tmp, bytes);
             File.Move(tmp, path, true);
+        }
+        else
+        {
+            // reused: its age restarts, so another version's clean-up (older than a day) never removes it before python opens it
+            try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
         return path;
     }
@@ -115,7 +165,7 @@ public static class FasterWhisperLive
         var psi = new ProcessStartInfo(plan.Python) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden };
         foreach (var a in new[]
                  {
-                     "-I", "-X", "utf8", "-u", script, "--model", plan.ModelDir, "--language", c.Language, "--compute", Compute,
+                     "-I", "-X", "utf8", "-u", script, "--model", plan.ModelDir, "--language", string.IsNullOrWhiteSpace(c.Language) ? "auto" : c.Language, "--compute", Compute,
                      "--parent", parentPid.ToString(CultureInfo.InvariantCulture),
                  })
             psi.ArgumentList.Add(a);
@@ -389,6 +439,9 @@ public sealed class FallbackLiveWorker : ILiveWorker
 
     /// <summary>The faster-whisper model while it runs ("Large v3 Turbo" for fw-large-v3-turbo), null on whisper.cpp.</summary>
     public string? RunningModelName => _onFasterWhisper ? FasterWhisperLive.ModelName(_plan.ModelDir) : null;
+
+    /// <summary>The faster-whisper model this worker loads first: the loading status names it, not the whisper.cpp model.</summary>
+    public string PlannedModelName => FasterWhisperLive.ModelName(_plan.ModelDir);
 
     public async Task StartAsync(TimeSpan timeout, CancellationToken ct)
     {

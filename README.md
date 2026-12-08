@@ -449,6 +449,22 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.4: No live speech lost to a worker crash: a piece being decoded when the faster-whisper worker crashes goes
+  back to the queue and the next engine decodes it; only a piece that already crashed one engine becomes a "could not
+  transcribe" note (1.3.3 noted it at once). The "thanks for watching" filler (ご視聴ください, ご視聴ありがとうございました,
+  視聴して頂きありがとうございました, チャンネル登録よろしくお願いします and the like, also with 御, commas or spaces) is
+  dropped from live text and the transcript, but only when it is the whole line after spaces and punctuation are
+  taken out: a sentence with other content ("録画をご視聴ください", "...、では次の議題に入ります") is kept. A
+  reduced-window decode that fails is decoded once more with the full 30 s window, and a decoder state that cannot be
+  made frees the held ones and is made once more, instead of failing the piece. Old faster-whisper worker scripts of
+  other RecBox versions (older than a day, read-only too) are removed from the temp folder. `--replay` removes an
+  earlier `live-kit.txt` in its folder even when read-only, and says so when it cannot. `tools/run-hidden.ps1`: when
+  the Windows process query fails, the GPU guard checks process names instead and logs which check it used; it never
+  reads a failed query as "not busy". The live log names the language of each piece. Language reuse per speaker
+  (skipping language detection after the first pieces) was tried and left out: on a 10-minute Japanese and Vietnamese
+  replay every variant lost speech that 1.3.3 kept; with a language set such as vi,ja live text still detects the
+  language of every piece (Auto and a single language work as in 1.3.3). The same
+  replay on 1.3.4: 274 lines as 1.3.3, lag 95 % 2.9 s (1.3.3 3.0 s), nothing skipped, the filler line gone.
 - 1.3.3: Live text at the meeting kit's speed. Cause of the 1.3.2 lag (3-77 s on 2026-12-04): pieces cut only after
   8 s, remote speech decoded twice (the mic hears the speakers; the echo tag came after decode), one serial queue,
   and the live worker below normal priority on a busy GPU. Now: cuts at a 0.35 s pause or at most about 4 s; a mic

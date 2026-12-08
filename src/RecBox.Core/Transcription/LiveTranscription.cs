@@ -995,6 +995,10 @@ public sealed class LiveTranscriber
     private readonly LiveTranscriberOptions _o;
     private readonly Dictionary<LiveSource, LiveFeed> _feeds = new();
     private readonly List<SpeechChunk> _pending = new();
+    /// <summary>1.3.4: pieces put back in the queue after a worker crash (a second crash on them is noted).</summary>
+    private readonly HashSet<SpeechChunk> _crashedOnce = new(ReferenceEqualityComparer.Instance);
+    /// <summary>Pieces holding their one crash retry (round d NOTE 6: none once each retry is answered, ok or not).</summary>
+    public int CrashRetriesHeld => _crashedOnce.Count;
     private readonly List<LiveLine> _lines = new();
     private readonly List<(LiveLine Line, double Deadline)> _held = new();
     private readonly List<TimedText> _speakerRecent = new();
@@ -1295,25 +1299,50 @@ public sealed class LiveTranscriber
                 // more, then whisper.cpp Vulkan, the stated fallback); only a whisper.cpp crash on the card goes to the processor
                 var fasterWhisperCrashed = worker is FallbackLiveWorker { OnFasterWhisper: true };
                 DisposeWorker();
-                Note(chunk.Start, Loc.F("ltn_restart", Span(chunk), ex.Message));
+                // 1.3.4: the pieces being decoded go back to the queue and the next engine decodes them; only a piece that
+                // already crashed one engine is noted as not transcribed
+                // a faster-whisper crash never uses up a piece's one retry: LiveEngines stops faster-whisper after
+                // MaxFasterWhisperFailures crashes, so the piece reaches whisper.cpp (the stated fallback) at the latest then
+                // round d NOTE 4: the batch was not decoded; its merge is counted when it is taken again, never twice
+                if (batch.Count > 1) MergedChunks -= batch.Count - 1;
+                var again = fasterWhisperCrashed ? new List<SpeechChunk>() : batch.Where(_crashedOnce.Contains).ToList();
+                var fresh = fasterWhisperCrashed ? batch.ToList() : batch.Where(c => !_crashedOnce.Contains(c)).ToList();
+                if (fresh.Count > 0)
+                {
+                    if (!fasterWhisperCrashed) foreach (var c in fresh) _crashedOnce.Add(c);
+                    lock (_lock) _pending.InsertRange(0, fresh);
+                    Log.Warn($"live text: the worker crashed while decoding {Span(chunk)} ({ex.Message}): {fresh.Count} piece(s) put back in the queue for the next engine");
+                    _signal.Release();
+                }
+                if (again.Count > 0)
+                {
+                    foreach (var c in again) _crashedOnce.Remove(c);
+                    var lost = CatchUp.Merge(again);
+                    Note(lost.Start, Loc.F("ltn_restart", Span(lost), ex.Message));
+                }
                 if (_config.Gpu && !fasterWhisperCrashed)
                 {
                     _config = _config with { Gpu = false }; // restart on the processor, like a failed start
                     ReportGpu(Loc.F("gpu_lt_failed", ex.Message));
                 }
-                RegisterCrash(ex.Message);
+                // faster-whisper crashes are capped by LiveEngines itself; they do not use up the crash budget that
+                // whisper.cpp needs for its own restart on the processor
+                RegisterCrash(ex.Message, counted: !fasterWhisperCrashed);
                 return;
             }
 
             // faster-whisper failed piece after piece and whisper.cpp took over inside the worker: engine, model and status follow
             if (worker is FallbackLiveWorker fb && !string.Equals(fb.Runtime, Runtime, StringComparison.Ordinal)) EngineSwitched(fb);
 
+            // round d NOTE 6: the pieces' one crash retry ends with this answer, ok or not
+            foreach (var c in batch) _crashedOnce.Remove(c);
             if (!reply.Ok)
             {
                 Log.Warn($"live text: chunk {id} failed: {reply.Error}");
                 Note(chunk.Start, Loc.F("ltn_failed", Span(chunk), reply.Error));
                 return;
             }
+            Log.Info($"live piece {id} src={chunk.Source}: decoded in {reply.Language ?? spec}");
             DecodeMs += reply.Ms;
             DecodedSeconds += chunk.Seconds;
             if (detect && reply.Detected is { } detected)
@@ -1439,7 +1468,7 @@ public sealed class LiveTranscriber
             var w = _o.WorkerFactory(cfg);
             try
             {
-                SetStatus(Loc.F("live_loading", WhisperModels.Get(cfg.ModelKey).Name, DeviceName.Where(null, cfg.Gpu)));
+                SetStatus(Loc.F("live_loading", (w as FallbackLiveWorker)?.PlannedModelName ?? WhisperModels.Get(cfg.ModelKey).Name, DeviceName.Where(null, cfg.Gpu)));
                 // before our own worker loads, so it is never counted: another engine already on the card is said in the status
                 string? shared = null;
                 if (cfg.Gpu && !_gpuEnginesChecked)
@@ -1490,10 +1519,10 @@ public sealed class LiveTranscriber
         return null;
     }
 
-    private void RegisterCrash(string reason)
+    private void RegisterCrash(string reason, bool counted = true)
     {
         var now = DateTime.UtcNow;
-        _crashes.Enqueue(now);
+        if (counted) _crashes.Enqueue(now);
         while (_crashes.Count > 0 && now - _crashes.Peek() > _o.CrashWindow) _crashes.Dequeue();
         Restarts++;
         if (_crashes.Count >= _o.MaxCrashes)
@@ -1537,6 +1566,12 @@ public sealed class LiveTranscriber
         Runtime = fb.Runtime;
         Device = Decode.OnGpu(fb.Runtime) ? fb.Device : null;
         FasterWhisperModel = fb.RunningModelName;
+        // the switch landed on the processor: same as a start that did (Gpu off, said once)
+        if (_config.Gpu && fb.Runtime is { } rt && !Decode.OnGpu(rt))
+        {
+            _config = _config with { Gpu = false };
+            ReportGpu(Loc.F("gpu_lt_unavailable", rt));
+        }
         Log.Info($"live text engine now {Runtime ?? "unknown"}{(Device is null ? "" : $", {Device}")}");
         SetStatus(Loc.F("live_on", ModelName, DeviceName.Where(Device, Decode.OnGpu(Runtime))));
     }

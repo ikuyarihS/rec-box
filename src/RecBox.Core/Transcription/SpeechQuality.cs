@@ -368,11 +368,40 @@ public static class TranscriptFilter
         "thanks for watching", "thank you for watching", "amara.org", "subtitles by", "sous-titres realises par", "sous-titrage",
         "subtitulos realizados por", "subtitulado por", "продолжение следует", "подпишись на канал", "подписывайтесь на канал",
         "субтитры сделал", "субтитры подготовил", "редактор субтитров", "구독과 좋아요", "구독 좋아요", "시청해 주셔서 감사합니다",
-        "ご視聴ありがとうございました", "チャンネル登録", "最後までご視聴", "字幕由", "请不吝点赞", "订阅我的频道",
+        "字幕由", "请不吝点赞", "订阅我的频道",
         "merci d'avoir regarde", "merci d avoir regarde", "abonnez-vous", "gracias por ver", "suscribete", "tekstitys:",
         "tekstitys lasse", "kiitos kun katsoit", "kiitos katsomisesta", "tekster af", "tak fordi du s", "undertekster af",
         "see you next time", "see you in the next video", "cam on cac ban da xem video", "nho like share",
+        // 1.3.4 round d: the "ご視聴" and チャンネル登録 family is matched as a WHOLE line only (ViewingFiller), never as a
+        // part of a sentence ("来週までに資料をご視聴いただき、..." is real speech)
     };
+
+    /// <summary>
+    /// 1.3.4 round d (main's ruling 1): one phrase of the thanks-for-watching family ("ご視聴ください",
+    /// "ご視聴ありがとうございました", "視聴して頂きありがとうございました", "最後までご視聴いただきありがとうございました",
+    /// "チャンネル登録よろしくお願いします" and the like). A phrase with anything else in it ("録画をご視聴ください") does not match.
+    /// </summary>
+    private static readonly Regex ViewingFillerLine = new(
+        @"^(?:(?:皆さん|皆様|みなさん|みなさま)?(?:" +
+        @"(?:最後まで|今日も|本日も|今回も)?(?:ご|御)?視聴(?:して|頂き|いただき|して頂き|していただき|くださり|下さり)?(?:まして)?" +
+        @"(?:誠に|本当に|どうも)?(?:ありがとうございました|ありがとうございます|ありがとう|ください|下さい)" +
+        @"|チャンネル登録(?:と高評価|と評価|とグッドボタン|といいね)?を?(?:よろしく|宜しく)?" +
+        @"(?:お願いします|お願いいたします|お願い致します|してね|してください|して下さい)?" +
+        @"))+$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// True when the WHOLE line, after trimming spaces and punctuation (。、！？!?.,), is the thanks-for-watching family
+    /// (one phrase or several in a row). A sentence that holds ご視聴 with other content is kept. Live text and the saved
+    /// transcript both go through <see cref="Hallucinated"/>, so the same rule holds for both.
+    /// </summary>
+    public static bool ViewingFiller(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        // gate 134d BLOCKER 1: spaces and punctuation are removed first (not split on), so "ご視聴、ありがとうございました！"
+        // and a live Join of [ご視聴] [ありがとうございました] are one phrase; "...、では次の議題に入ります" still has other content
+        var line = Regex.Replace(text.Normalize(System.Text.NormalizationForm.FormKC), @"[\s\p{P}\p{S}]+", "");
+        return line.Length > 0 && ViewingFillerLine.IsMatch(line);
+    }
 
     private static readonly string[] BadFolded = Bad.Select(Fold).ToArray();
 
@@ -428,6 +457,7 @@ public static class TranscriptFilter
     {
         var t = Fold(text);
         if (BadFolded.Any(b => t.Contains(b, StringComparison.Ordinal))) return true;
+        if (ViewingFiller(text)) return true;
         var whole = Regex.Replace(t, @"[\W_]+", " ").Trim();
         return BadWholeFolded.Contains(whole);
     }

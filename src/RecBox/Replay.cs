@@ -107,7 +107,8 @@ public static class Replay
             Func<TimeSpan> clock = () => TimeSpan.FromTicks((long)(sw.Elapsed.Ticks * speed));
             // the kit-format rolling file of this replay (a copy folder: an earlier replay's file is replaced)
             var kitFile = Path.Combine(dir, KitTranscript.FileName);
-            try { File.Delete(kitFile); } catch (IOException) { }
+            // r2 NOTE 7: a read-only kit file is removed too; one that cannot be removed is said, never a crash
+            if (ReplayFiles.TryRemove(kitFile) is { } kept) Say($"earlier {KitTranscript.FileName} not removed: {kept}");
             stats["kitFile"] = KitTranscript.FileName;
             var live = new LiveTranscriber(new LiveTranscriberOptions
             {

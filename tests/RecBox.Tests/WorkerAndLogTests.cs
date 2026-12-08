@@ -766,7 +766,9 @@ public sealed class WorkerAndLogTests : IDisposable
         Assert.Equal(2, starts);
         Assert.Equal(1, live.Restarts);
         Assert.False(live.Failed);
-        Assert.Contains(lines, l => l.IsNote && l.Text.Contains("could not transcribe 00:05 to 00:08") && l.Text.Contains("0xC0000005"));
+        // 1.3.4: the piece being decoded when the worker died goes back to the queue and the restarted worker decodes it
+        Assert.DoesNotContain(lines, l => l.IsNote && l.Text.Contains("could not transcribe"));
+        Assert.Contains(lines, l => !l.IsNote && l.Speaker == "Others" && l.Start.TotalSeconds >= 5 && l.Start.TotalSeconds < 8);
         var first = lines.First(l => l.Text == "chunk 1");
         Assert.Equal("You", first.Speaker);
         Assert.Equal(1.5, first.Start.TotalSeconds, 2);

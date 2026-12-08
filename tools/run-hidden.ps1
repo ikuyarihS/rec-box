@@ -15,8 +15,12 @@
 # its servers only once a --replay runs, so counting them would block every replay. Busy: it waits up to
 # -BusyWaitSec (checks every 15 s), then exits 75 without starting anything; it never stops or touches the busy
 # processes. -NoGpuGuard skips the check.
+# The check reads command lines through WMI. When the WMI query fails it never fails open: it falls back to a
+# process-name check where any other RecBox.exe or python.exe running counts as busy, and it prints which path it
+# used ("gpu guard: wmi" or "gpu guard: process-name check, wmi failed: <why>").
 # Test the busy rule without starting anything: -BusyTestName <process name> -BusyTestCommandLine "<command line>"
-# prints "busy: <label>" or "not busy" and exits 0.
+# prints "busy: <label>" or "not busy" and exits 0. -BusyTestWmiFail runs the whole check with the WMI query failing
+# (-BusyTestProcessNames "RecBox.exe,notepad.exe" stands in for the running processes) and prints the same.
 param(
     [string] $Exe = "",
     [string] $ArgLine = "",
@@ -24,7 +28,9 @@ param(
     [switch] $NoGpuGuard,
     [int] $BusyWaitSec = 0,
     [string] $BusyTestName = "",
-    [string] $BusyTestCommandLine = ""
+    [string] $BusyTestCommandLine = "",
+    [switch] $BusyTestWmiFail,
+    [string] $BusyTestProcessNames = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -35,6 +41,45 @@ function Get-BusyLabel([string] $Name, [string] $CommandLine, [int] $ProcessId) 
     }
     if ($Name -ilike "python*" -and $CommandLine -imatch 'live\.py') { return "kit $Name pid=$ProcessId" }
     return $null
+}
+
+# What already runs speech on the GPU: another RecBox.exe --live-worker or --replay, the kit (python live.py). Nothing else.
+# WMI failed (no command lines to read): any other RecBox.exe or python.exe counts as busy, never "not busy" by default.
+function Get-GpuBusy([switch] $WmiFail, [string] $FakeNames = "") {
+    $busy = New-Object System.Collections.Generic.List[string]
+    $procs = $null
+    $why = ""
+    try {
+        if ($WmiFail) { throw "simulated by -BusyTestWmiFail" }
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch { $why = $_.Exception.Message; $procs = $null }
+    if ($null -ne $procs) {
+        Write-Host "gpu guard: wmi"
+        foreach ($p in $procs) {
+            if ($p.ProcessId -eq $PID) { continue }
+            $label = Get-BusyLabel ([string]$p.Name) ([string]$p.CommandLine) ([int]$p.ProcessId)
+            if ($label) { $busy.Add($label) }
+        }
+        return $busy.ToArray()
+    }
+    Write-Host "gpu guard: process-name check, wmi failed: $why"
+    if ($FakeNames -ne "") {
+        $list = @($FakeNames -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | ForEach-Object { [pscustomobject]@{ Name = $_; Id = 0 } })
+    } else {
+        $list = @(Get-Process -Name RecBox, python* -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Name = ($_.ProcessName + ".exe"); Id = $_.Id } })
+    }
+    foreach ($p in $list) {
+        if ($p.Id -ne 0 -and $p.Id -eq $PID) { continue }
+        $n = [string]$p.Name
+        if ($n -imatch '^(recbox|python[^\\/]*?)(\.exe)?$') { $busy.Add("$n pid=$($p.Id) (process-name check)") }
+    }
+    return $busy.ToArray()
+}
+
+if ($BusyTestWmiFail) {
+    $b = @(Get-GpuBusy -WmiFail -FakeNames $BusyTestProcessNames)
+    if ($b.Count -gt 0) { Write-Output ("busy: " + ($b -join "; ")) } else { Write-Output "not busy" }
+    exit 0
 }
 
 if ($BusyTestName -ne "") {
@@ -111,16 +156,6 @@ public static class HiddenDesktop {
 }
 "@
 
-# What already runs speech on the GPU: another RecBox.exe --live-worker or --replay, the kit (python live.py). Nothing else.
-function Get-GpuBusy {
-    $busy = New-Object System.Collections.Generic.List[string]
-    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
-        if ($p.ProcessId -eq $PID) { continue }
-        $label = Get-BusyLabel ([string]$p.Name) ([string]$p.CommandLine) ([int]$p.ProcessId)
-        if ($label) { $busy.Add($label) }
-    }
-    return $busy.ToArray()
-}
 
 if (-not $NoGpuGuard -and $ArgLine -match '(^|\s)--replay(\s|$)') {
     $deadline = (Get-Date).AddSeconds([Math]::Max(0, $BusyWaitSec))
