@@ -52,10 +52,12 @@ public sealed class LiveSpeedTests
     }
 
     [Fact]
-    public void LiveCuts_PiecesAreAtMostFourSeconds()
+    public void LiveCuts_AreTheKitPauseCut()
     {
-        Assert.True(LiveCuts.MaxSeg <= 4.0, $"LiveCuts.MaxSeg {LiveCuts.MaxSeg}");
-        Assert.True(LiveCuts.Pause < 0.45);
+        // the kit's live.py: --pause 0.45, --min-seg 2; the cap is 4 s (1.3.5, the kit's 8 s kept speech waiting)
+        Assert.Equal(0.45, LiveCuts.Pause);
+        Assert.Equal(2.0, LiveCuts.MinSeg);
+        Assert.Equal(4.0, LiveCuts.MaxSeg);
         // 20 s of speech with no pause: the live segmenter cuts it into pieces of at most about 4 s
         var seg = new KitSegmenter(LiveSource.Mic, (_, count) => new[] { (0, count) })
         {
@@ -65,9 +67,32 @@ public sealed class LiveSpeedTests
         var chunks = new List<SpeechChunk>();
         for (var i = 0; i < audio.Length; i += 1600) chunks.AddRange(seg.Push(audio.AsSpan(i, Math.Min(1600, audio.Length - i))));
         if (seg.Flush() is { } last) chunks.Add(last);
-        Assert.True(chunks.Count >= 4, $"{chunks.Count} pieces");
+        // no pause anywhere: cut at the cap four times (the check runs every 0.3 s from 2 s, so at 4.1 s), the rest is the last piece
+        Assert.Equal("4.1 4.1 4.1 4.1 3.6", string.Join(" ", chunks.Select(c => c.Seconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))));
         Assert.All(chunks, c => Assert.True(c.Seconds <= LiveCuts.MaxSeg + 0.3, $"{c.Seconds:0.00} s piece"));
         Assert.True(chunks.Sum(c => c.Seconds) >= 18, "speech lost between pieces");
+    }
+
+    private static string CapCuts(Func<int, (int, int)[]> spans)
+    {
+        var seg = new KitSegmenter(LiveSource.Mic, (_, count) => spans(count))
+        {
+            Pause = LiveCuts.Pause, MinSeg = LiveCuts.MinSeg, MaxSeg = LiveCuts.MaxSeg,
+        };
+        var audio = Voice(7 * 16000, 3, 0.05, 0.3);
+        var chunks = new List<SpeechChunk>();
+        for (var i = 0; i < audio.Length; i += 1600) chunks.AddRange(seg.Push(audio.AsSpan(i, Math.Min(1600, audio.Length - i))));
+        return chunks.Count == 0 ? "" : chunks[0].Seconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    [Fact]
+    public void KitSegmenter_AtTheCap_CutsAtTheLatestPauseWithinOneSecond_ElseAtTheCap()
+    {
+        const int R = 16000;
+        // the only inner pause ended 1.8 s before the cap (2.0-2.3 s): too far back, cut at the cap (first check past 4 s: 4.1 s)
+        Assert.Equal("4.10", CapCuts(n => n > (int)(2.3 * R) ? new[] { (0, 2 * R), ((int)(2.3 * R), n) } : new[] { (0, n) }));
+        // an inner pause 3.4-3.6 s, within the last 1 s at the cap: cut there (+0.05 s)
+        Assert.Equal("3.45", CapCuts(n => n > (int)(3.6 * R) ? new[] { (0, (int)(3.4 * R)), ((int)(3.6 * R), n) } : new[] { (0, n) }));
     }
 
     [Fact]

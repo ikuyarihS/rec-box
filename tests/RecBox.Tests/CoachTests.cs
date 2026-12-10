@@ -287,7 +287,8 @@ public sealed class CoachTests : IDisposable
         Assert.Equal(2, p.Calls);
         Assert.Contains("send the quote", p.Users[1]);
         var s = e.Snapshot();
-        Assert.Equal(1, s.Calls);
+        Assert.Equal(2, s.Calls); // real model calls: the failed one and the retry
+        Assert.Equal(1, s.Failures);
         Assert.Single(s.Notes);
     }
 
@@ -462,7 +463,9 @@ public sealed class CoachTests : IDisposable
         var legacy = new CoachSettings { Enabled = true, Provider = CoachProviderKind.Anthropic };
         try
         {
-            Assert.IsType<ClaudeCliProvider>(CoachProviders.Create(legacy)); // made only, never called here
+            var made = CoachProviders.Create(legacy); // made only, never warmed or called here
+            Assert.IsType<ClaudeStreamProvider>(made); // 1.3.5: Claude Code as one kept-open session
+            (made as IDisposable)?.Dispose();
         }
         catch (CoachProviderException ex)
         {
@@ -769,6 +772,10 @@ public sealed class CoachTests : IDisposable
         Assert.Single(snap.Alerts);
         Assert.Contains(snap.Notes, n => n.Text.Contains("Friday"));
         Assert.DoesNotContain("$", snap.UsageText);
+        // the report line, read end to end: both wakes due 2.5 s after their line, 1 s after the speech end
+        Assert.StartsWith("coach replay: 2 wake(s), 2 model call(s) (0 failed, 0 plain fallback(s)); " +
+                          "cue delay (speech end to cue) p50 3.5 s, p95 3.5 s over 1 cue(s); " +
+                          "answer delay (speech end to answer) p50 3.5 s, p95 3.5 s over 2 answer(s); cost: tokens ", Assert.Single(said));
         Assert.True(File.Exists(Path.Combine(outDir, "coach.md")));
         Assert.Single(said);
     }
@@ -1423,6 +1430,27 @@ public sealed class CoachTests : IDisposable
         Assert.Contains("localhost:11434", clean);
         File.WriteAllText(f, "{ not json, Brief: secret");
         Assert.DoesNotContain("secret", Diagnostics.CleanSettings(f));
+    }
+
+    [Theory]
+    [InlineData(60, 0, false)] // the question is the last line
+    [InlineData(58, 1, true)]  // the replay is cut at 1 minute, the next line comes at 75 s
+    [InlineData(60, 0, true)]  // a later line exists
+    public async Task CoachReplay_LastWake_RunsAtItsOwnTime_ReportLineEndToEnd(double at, double maxMinutes, bool later)
+    {
+        var lines = new List<CoachLine>
+        {
+            new(TimeSpan.FromSeconds(5), "Others", "Hello everyone, welcome.", SpeechEnd: TimeSpan.FromSeconds(4)),
+            new(TimeSpan.FromSeconds(at), "Others", "How much does the 300 unit plan cost per month?", SpeechEnd: TimeSpan.FromSeconds(at - 1)),
+        };
+        if (later) lines.Add(new(TimeSpan.FromSeconds(75), "Others", "Yes, okay.", SpeechEnd: TimeSpan.FromSeconds(74)));
+        var said = new List<string>();
+        var outDir = Path.Combine(_dir, $"replay-{at}-{maxMinutes}-{later}");
+        await CoachReplay.RunAsync(lines, new CoachSettings { Enabled = true }, new FakeCoachProvider(), outDir, "t", maxMinutes, said.Add);
+        // 1 s from speech end to the line, 2.5 s coalesce, then the call: the same with or without a later line
+        Assert.StartsWith("coach replay: 1 wake(s), 1 model call(s) (0 failed, 0 plain fallback(s)); " +
+                          "cue delay (speech end to cue) p50 3.5 s, p95 3.5 s over 1 cue(s); " +
+                          "answer delay (speech end to answer) p50 3.5 s, p95 3.5 s over 1 answer(s); cost: tokens ", Assert.Single(said));
     }
 
     // ---------- the app's exit paths (the tests reference RecBox.Core only: these read the app's code) ----------

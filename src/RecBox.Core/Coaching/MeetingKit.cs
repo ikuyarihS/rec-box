@@ -583,7 +583,8 @@ public static class CoachReplay
                   ?? throw new InvalidDataException($"{liveJson} is empty");
         return doc.Lines
             .OrderBy(l => l.Emitted ?? l.End)
-            .Select(l => new CoachLine(TimeSpan.FromSeconds(l.Emitted ?? l.End), SpeakerOf(l), l.Text, l.Echo, l.Source == "note" || (l.Source.Length == 0 && l.Speaker == "RecBox")))
+            .Select(l => new CoachLine(TimeSpan.FromSeconds(l.Emitted ?? l.End), SpeakerOf(l), l.Text, l.Echo, l.Source == "note" || (l.Source.Length == 0 && l.Speaker == "RecBox"),
+                TimeSpan.FromSeconds(l.End)))
             .ToList();
     }
 
@@ -613,19 +614,36 @@ public static class CoachReplay
         foreach (var l in lines)
         {
             if (maxMinutes > 0 && l.At.TotalMinutes > maxMinutes) break;
+            // a wake due before this line runs at its own time, as the live timer would run it
+            while (engine.DueAt is { } due && due > now && due < l.At)
+            {
+                now = due;
+                engine.Pump();
+                await engine.WhenIdleAsync().ConfigureAwait(false);
+            }
             if (l.At > now) now = l.At;
             engine.Pump();
             await engine.WhenIdleAsync().ConfigureAwait(false);
             engine.Post(l);
             posted++;
         }
-        now += TimeSpan.FromSeconds(10);
-        engine.Pump();
-        await engine.WhenIdleAsync().ConfigureAwait(false);
+        // the wakes still waiting after the last line run at their own time too (the same 2.5 s as before a later line),
+        // never at an invented later clock that would add its wait to the cue delay
+        for (var i = 0; i < 10_000 && engine.DueAt is { } due; i++)
+        {
+            if (due > now) now = due;
+            engine.Pump();
+            await engine.WhenIdleAsync().ConfigureAwait(false);
+            if (engine.DueAt is { } still && still <= now) break; // nothing ran: Stop sends what still waits
+        }
         var snap = await engine.StopAsync(TimeSpan.FromSeconds(120)).ConfigureAwait(false);
         Directory.CreateDirectory(outDir);
         CoachStore.Save(outDir, sessionId, snap);
-        say?.Invoke($"{posted} live line(s), {engine.Wakes} wake(s), {snap.Calls} call(s), {snap.Failures} failure(s), {snap.Cues.Count} cue(s) " +
+        // one report line: the replay's figures (wakes, real model calls, failures, fallbacks, cue delay, tokens), then
+        // what the coach wrote
+        var fallbacks = (provider as ICoachCallStats)?.Fallbacks ?? 0;
+        say?.Invoke(CoachDelays.Report(engine.Wakes, snap.Calls, snap.Failures, fallbacks, snap.UsageText, engine.Timings) + " | " +
+                    $"{posted} live line(s), {engine.Wakes} wake(s), {snap.Cues.Count} cue(s) " +
                     $"({snap.ThrottledCues} held back by the 3-minute limit), {snap.Questions.Count} question(s), {snap.NextSteps.Count} next step(s), {snap.Notes.Count} note(s)");
         return snap;
     }

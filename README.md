@@ -10,6 +10,11 @@ The interface is in English or Vietnamese (Tiếng Việt). It follows the Windo
 restart, and RecBox remembers the choice (also under Settings, Interface). The coach's own output language is a
 separate setting.
 
+New in 1.3.5: live text cuts speech the meeting kit's way (a piece ends at a pause of 0.45 s, at most about 4 s:
+cut at the latest pause near 4 s, or at 4 s),
+and the live coach keeps one Claude Code session open with a warm spare, so a cue does not wait for a cold start.
+See the Changelog for details.
+
 ## Use it
 
 1. Install: run `RecBox-win-Setup.exe`. It installs for the current user only (no admin prompt) and opens RecBox.
@@ -170,7 +175,9 @@ down (or press **Jump to latest**). **Copy all** copies the lines; **Translate t
   why; a change applies from the next piece of speech, and the transcript after Stop uses the language at Stop.
   Both are saved in `session.json` and `live-transcript.json`.
 - How it works: the captured audio is turned into 16 kHz mono and cut where people pause (Silero voice detection,
-  pauses of 0.35 s, pieces of 1.5 to about 4 s; loudness if Silero cannot run), and each piece goes to one live worker process
+  the meeting kit's cut since 1.3.5: a pause of 0.45 s ends a piece, pieces of 2 to about 4 s; a piece that reaches
+  4 s is cut at its latest pause that ends within its last 1 s, else at 4 s; loudness if Silero cannot run), and
+  each piece goes to one live worker process
   (`RecBox.exe --live-worker`) that keeps the model loaded. If that process crashes it is started again (after 3
   crashes in a minute live text stops and says so).
 - Every line goes through the same filters as the transcript: Whisper's tags (`[Music]`) and stock phrases
@@ -267,8 +274,8 @@ Models: each tool's own default, or type any model the tool knows. For Claude Co
 (balanced), **Haiku 5.5** (fastest) and **Opus 5.5** (strongest). The Codex and Gemini command lines follow their
 documentation; they were tested with stand-in programs, not with the real tools.
 
-Every tool runs headless with no window, inside a Windows job object: Stop, pausing the coach, closing RecBox or
-RecBox being killed ends the tool and everything it started. The prompt file (`%TEMP%\recbox-coach-<pid>-<id>.md`)
+Every tool runs headless with no window, inside a Windows job object (the kept Claude Code session and its spare
+too): Stop, pausing the coach, closing RecBox or RecBox being killed ends the tool and everything it started. The prompt file (`%TEMP%\recbox-coach-<pid>-<id>.md`)
 is deleted after each call, and files left by an earlier run that crashed are removed at the next start. A request
 to a local server is cancelled the same way.
 
@@ -296,6 +303,13 @@ Each look sends a lean prompt: the coach rules, your brief (cut at 12,000 charac
 The prompt never grows with the meeting length. A free local filter decides when to look: fillers ("dạ", "yeah"),
 repeats, junk lines and echo-only mic lines never wake it; lines said within 2.5 s go together; a question, a
 number, an action word, a term from your brief, a topic change, or 6 quieter lines wake it. One call runs at a time.
+Claude Code runs as one session kept open for the recording (1.3.5), with a second one started in the background as
+a spare: a wake is one more turn of a running session, not a new start. A session that dies, is 30 minutes old or
+has answered 10 wakes is swapped for the spare; a session that fails mid-answer sends that wake as one plain call.
+A failed session is started again after a short wait (1 s, doubling up to 30 s), never given up for the rest of the
+recording; only a wake with no session ready goes as one plain call. One wake has one time limit: a session turn may
+take 30 s, and the plain call that answers it only what is left of the 90 s. Pausing the coach closes the session and the spare;
+turning it on again starts them. Translation with Claude Code always uses plain calls and keeps no session.
 After 300 calls in a recording it stops and says so. RecBox shows no prices: the Coach tab shows the running count
 and the tokens in, out and cached, as each tool reports them, or counted as characters / 4 and marked "(estimate)"
 when a tool reports none. Before you start, the setup shows an estimate of tokens per hour for the coach and for
@@ -318,18 +332,24 @@ RecBox.exe --coach-replay "<recording folder>" --out "<folder>" [--brief brief.m
 RecBox.exe --repair-wav "<recording folder or file>"   # fixes WAV headers a crash left unfinished
 ```
 
+The coach replay ends with one report line: wakes, real model calls (session turns and plain calls, with how many
+failed and how many wakes went as a plain call), the cue delay from the end of the speech that woke
+the coach to the cue (median and 95 %), and the tokens. With `--provider fake` (the default) nothing is sent and
+nothing is paid. A wake runs at its own time between lines (2.5 s after the last line, as in a recording); only the
+AI call itself runs at real speed.
+
 ### RecBox and the meeting kit
 
 What the LIVE-MEETING kit (scripts) can do, and where it is in RecBox 1.3.0:
 
 | Kit capability | In RecBox |
 |---|---|
-| Live listener (live-listen + live-gate): free filter, 2.5 s coalescing, one headless Claude call per look | implemented: the live coach |
+| The kit's coach (its listener scripts): a free filter, lines said within 2.5 s go together, one Claude session kept warm | implemented: the live coach (1.3.5: one Claude Code session kept open, with a warm spare) |
 | Reply lines LOG / QA / NEXT / CUE / ESCALATE / SKIP, markdown-wrapped tags read too | implemented (Coach tab, coach.md) |
 | CUE at most once per 3 minutes, as a notification | implemented (quiet tray notification, no focus) |
 | Number guard ([CẦN XÁC NHẬN]) | implemented as `[to confirm]` |
 | Retry with backoff, stall timeout, failure note | implemented (90 s per call, 30 s to 10 min backoff, short note) |
-| Context rotation (brief rebuilt from the lead + last 3 minutes) | implemented: every look is rebuilt this way, so nothing to rotate |
+| Context rotation (brief rebuilt from the lead + last 3 minutes) | implemented: every look sends the brief and the last 3 minutes; since 1.3.5 the kept Claude Code session also holds its earlier looks and is swapped for the warm spare after 10 looks or 30 minutes |
 | Model choice (Sonnet default, Opus) | implemented, plus Haiku, Codex CLI, Gemini CLI and local model servers |
 | Re-aim mid-meeting (edit the lead) | implemented: goal, brief, role, style editable while recording |
 | ESCALATE.log | implemented as "Needs your attention" in the panel and coach.md |
@@ -417,7 +437,7 @@ light or dark system theme). A desktop app also installs from a plain Setup.exe 
 | Worker log | `%AppData%\RecBox\logs\worker.log`: everything the transcription worker and whisper.cpp print (rolls the same way) |
 | Crash files | `%AppData%\RecBox\logs\crash-<time>.txt`: stack trace and PC details of any unhandled error (newest 10 kept) |
 | Diagnostics | Settings, Help and diagnostics: **Open log folder**, or **Copy diagnostics** (one zip of logs, crash files, settings and PC details, never audio, copied to the clipboard to paste into a chat or email) |
-| Coach prompt files | `%TEMP%\recbox-coach-<pid>-<id>.md`: the coach prompt for one Claude Code call, deleted after the call; leftovers of a crashed run go at the next start |
+| Coach prompt files | `%TEMP%\recbox-coach-<pid>-<id>.md`: the coach prompt of one Claude Code session (or of one plain call when a session fails), deleted when that session or call ends; leftovers of a crashed run go at the next start |
 | Boost restore file | `%AppData%\RecBox\mic-boost-<pid>.json`: the original mic values while recording, so a crash can be undone at the next start; gone after each recording, except for a value that could not be restored yet, which stays (also as `mic-boost-left-<id>.json`) until a start can restore it |
 | App | `%LocalAppData%\RecBox` (installed by Setup.exe) |
 
@@ -426,7 +446,7 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 ## Known limits
 
 - Live text is less accurate than the transcript after Stop (short pieces, no context between them), and a word cut
-  at a piece boundary (about every 4 s) can be lost. Its times follow the recording clock and can be off by a fraction of a second.
+  at a piece boundary (at a pause, or at the 4 s cap when nobody pauses, at most about 4 s apart) can be lost. Its times follow the recording clock and can be off by a fraction of a second.
 - The echo check before decode keeps the last 2 minutes of system audio. When live text is further behind, a queued
   mic piece has no system audio left to compare: the check is skipped for it (logged, counted in the stop line of
   the log), it is decoded, and remote speech can then make a line twice.
@@ -449,6 +469,24 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.5: Back to basics, the meeting kit's way. Live text cuts speech like the kit: a pause of 0.45 s or more after
+  speech ends a piece (cut 0.1 s after the speech), the speech check runs every 0.3 s once 2 s are buffered, and a
+  piece that reaches 4 s is cut at its latest pause that ends within its last 1 s (0.05 s after it), else at 4 s.
+  The kit cuts at 8 s at its longest pause, which can be 4-7 s back, so that speech waited for the next cut (on the
+  10-minute replay clip live text was 5.2 s behind at 95 % with the kit's 8 s cap); 1.3.3 and 1.3.4 also cut at the
+  longest pause, at 4 s. In an offline simulation on that clip the wait after a cut at 95 % fell to about 0.6 s,
+  at most 1.0 s. The live engine still decodes one silent second
+  when it loads, so the first real piece does not pay for it. The coach keeps its free local filter (questions,
+  numbers, action words, meeting terms; lines within 2.5 s go together), so no model call runs on every line, and
+  Claude Code now runs as one session kept open with a warm spare: a wake is one more turn of a running session,
+  not a new start, and a dead or worn-out session is swapped for the spare. `--coach-replay` now reports wakes,
+  model calls, the cue delay from speech end to cue (median and 95 %) and tokens; `--provider fake` costs nothing.
+  Measured on a 10-minute Japanese and Vietnamese replay (RTX 3060 Laptop, Large v3 Turbo): live text 0.9 s behind
+  the end of the speech (median) and 2.2 s (95 %; 1.3.4: 1.1 s and 2.8 s), 0 s skipped, the first word on screen
+  4.7 s after it was said (median; 1.3.4: 4.8 s), the graphics card busy 21.5 % (1.3.4: 26.4 %). The coach replay of
+  that live text with `--provider fake`: 56 wakes, 56 model calls, answer 3.3 s after the speech end (median) and
+  4.2 s (95 %); only 3 of the answers were cues (3.3 s and 4.0 s), so the cue figures rest on few cues. Neither
+  counts the time Claude itself takes to answer.
 - 1.3.4: No live speech lost to a worker crash: a piece being decoded when the faster-whisper worker crashes goes
   back to the queue and the next engine decodes it; only a piece that already crashed one engine becomes a "could not
   transcribe" note (1.3.3 noted it at once). The "thanks for watching" filler (ご視聴ください, ご視聴ありがとうございました,

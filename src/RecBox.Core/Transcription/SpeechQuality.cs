@@ -818,8 +818,9 @@ public static class EnergyVad
 
 /// <summary>
 /// The kit's segmenter (live.py process, lines 988-1010) for one source: 0.1 s reads; Silero every 0.3 s once
-/// the buffer holds 2 s; cut 0.1 s after a pause of 0.45 s that follows speech; at 8 s cut at the longest inner
-/// pause, else hard; a buffer of only silence over 2 s is dropped keeping its last 0.3 s. Silence never reaches
+/// the buffer holds 2 s; cut 0.1 s after a pause of 0.45 s that follows speech; at the 4 s cap cut at the latest
+/// inner pause that ends within the last 1 s (+0.05 s), else at the buffer end (1.3.5: the kit's longest-pause cut
+/// could sit 4-7 s back and keep that speech waiting); a buffer of only silence over 2 s is dropped keeping its last 0.3 s. Silence never reaches
 /// Whisper: a chunk is only ever cut out of a buffer the detector found speech in.
 /// </summary>
 public sealed class KitSegmenter
@@ -845,7 +846,10 @@ public sealed class KitSegmenter
 
     public double Pause { get; init; } = 0.45;
     public double MinSeg { get; init; } = 2.0;
-    public double MaxSeg { get; init; } = 8.0;
+    public double MaxSeg { get; init; } = 4.0;
+
+    /// <summary>At the cap, only an inner pause that ends within this many seconds of the buffer end is a cut point.</summary>
+    public double CapWindow { get; init; } = 1.0;
 
     /// <summary>Times the detector was unavailable and loudness was used instead.</summary>
     public int Fallbacks { get; private set; }
@@ -928,18 +932,17 @@ public sealed class KitSegmenter
             cut = Math.Min(_len, lastEnd + (int)(0.1 * Rate));
         else if (dur >= MaxSeg)
         {
-            var best = -1;
-            var bestGap = -1;
-            for (var i = 0; i + 1 < sp.Count; i++)
+            // at the cap: the latest inner pause that ends within the last CapWindow seconds (+0.05 s pad), else the
+            // buffer end; a pause further back would leave the speech after it waiting for the next decision
+            var cutAt = _len;
+            var window = _len - (int)(CapWindow * Rate);
+            for (var i = sp.Count - 2; i >= 0; i--)
             {
-                var gap = sp[i + 1].Start - sp[i].End;
-                if (gap > bestGap || (gap == bestGap && sp[i].End > best))
-                {
-                    bestGap = gap;
-                    best = sp[i].End;
-                }
+                if (sp[i + 1].Start <= sp[i].End || sp[i + 1].Start < window) continue;
+                cutAt = Math.Min(_len, sp[i].End + (int)(0.05 * Rate));
+                break;
             }
-            cut = best >= 0 ? Math.Min(_len, best + (int)(0.05 * Rate)) : _len;
+            cut = cutAt;
         }
         if (cut is { } c && c > 0 && _t0 is { } t0)
         {

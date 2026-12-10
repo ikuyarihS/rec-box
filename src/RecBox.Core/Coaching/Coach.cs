@@ -357,7 +357,8 @@ public sealed class CoachRun
 }
 
 /// <summary>One line the coach reads: live text (You / Others, echo tag) or a RecBox note ([SYS]).</summary>
-public sealed record CoachLine(TimeSpan At, string Speaker, string Text, bool Echo = false, bool IsSys = false)
+/// <param name="SpeechEnd">When the speech of the line ended (null: not known, <paramref name="At"/> is used).</param>
+public sealed record CoachLine(TimeSpan At, string Speaker, string Text, bool Echo = false, bool IsSys = false, TimeSpan? SpeechEnd = null)
 {
     public string Stamp => Stamps.Of(At);
 }
@@ -628,7 +629,9 @@ public static class CoachProviders
             case CoachProviderKind.ClaudeCli:
             case CoachProviderKind.Anthropic: // a 1.3.0 preview setting: Claude Code instead of a key
                 var exe = ClaudeCliProvider.Find() ?? throw new CoachProviderException(Loc.F("cli_missing", Loc.T("ai_claude")));
-                return new ClaudeCliProvider(exe, s.Model ?? "");
+                // the coach warms it (one kept session plus a spare); a caller that never warms it (the translator)
+                // gets plain one-off calls and no session is ever started for it
+                return new ClaudeStreamProvider(exe, s.Model ?? "");
             case CoachProviderKind.CodexCli:
                 var codex = CodexCliProvider.Find() ?? throw new CoachProviderException(Loc.F("cli_missing", Loc.T("ai_codex")));
                 return new CodexCliProvider(codex, s.CodexModel ?? "");
@@ -851,6 +854,27 @@ public static class CliRunner
     public static Action<Process>? Started { get; set; }
 
     public sealed record Result(string Stdout, string Stderr, int ExitCode);
+
+    /// <summary>
+    /// A tool process RecBox keeps running itself (the coach's Claude Code session, 1.3.5): put in the same job as a call,
+    /// so it dies with RecBox even when RecBox is killed, and killed by <see cref="KillAll"/> at exit. Release it when it ends.
+    /// </summary>
+    public static void Adopt(Process p)
+    {
+        Job.Value?.Assign(p);
+        lock (Gate) Running.Add(p);
+    }
+
+    public static void Release(Process p)
+    {
+        lock (Gate) Running.Remove(p);
+    }
+
+    /// <summary>True while the process of this id is one RecBox started and kills at exit.</summary>
+    public static bool Tracks(int pid)
+    {
+        lock (Gate) return Running.Any(p => { try { return p.Id == pid; } catch (InvalidOperationException) { return false; } });
+    }
 
     public static int RunningCount
     {
@@ -1660,6 +1684,7 @@ public sealed class CoachEngine : IDisposable
         _provider = o.Provider;
         _setup = o.Setup;
         _system = CoachPrompt.System(_setup);
+        (_provider as ICoachWarm)?.Warm(_system);
         _gate = new CoachGate(_setup.Terms, o.Languages, o.Heartbeat);
         _cues = new CueThrottle(TimeSpan.FromSeconds(o.CueGapSeconds));
         _state = new CoachSnapshot
@@ -1681,6 +1706,23 @@ public sealed class CoachEngine : IDisposable
 
     public int Wakes { get; private set; }
 
+    private TimeSpan _wakeStart, _wakeEnd;
+    /// <summary>Speech end of the line that first made the waiting lines due (a later trigger joining the wake does not move it).</summary>
+    private TimeSpan _triggerEnd;
+    private readonly List<CoachWakeTiming> _timings = new();
+
+    /// <summary>Every answered wake: speech end, call start, call seconds, cues (the replay's cue delay).</summary>
+    public IReadOnlyList<CoachWakeTiming> Timings { get { lock (_lock) return _timings.ToList(); } }
+
+    /// <summary>When the waiting lines are due for a wake (null: none waits, or a call runs). The replay runs a wake at its own time.</summary>
+    public TimeSpan? DueAt
+    {
+        get
+        {
+            lock (_lock) return _busy || _pending.Count == 0 ? null : (_due > _backoffUntil ? _due : _backoffUntil);
+        }
+    }
+
     /// <summary>
     /// The coach switch turned off during the recording: lines are ignored and nothing is sent until it is on again. A
     /// call in flight is ended at once (its AI tool killed, its request cancelled); its lines are dropped like the waiting ones.
@@ -1690,6 +1732,10 @@ public sealed class CoachEngine : IDisposable
         get { lock (_lock) return _paused; }
         set
         {
+            ICoachProvider rest;
+            string system;
+            // the session closes before the call in flight is cancelled, so that cancel reads as a pause, not a timeout
+            if (value && _provider is ICoachWarm and IDisposable closing) closing.Dispose();
             lock (_lock)
             {
                 _paused = value;
@@ -1704,6 +1750,14 @@ public sealed class CoachEngine : IDisposable
                 }
                 _state.Status = value ? Loc.T("coach_off_kept") : Loc.T("coach_listening_again");
                 _calm = !value;
+                rest = _provider;
+                system = _system;
+            }
+            // 1.3.5: a paused coach keeps no Claude Code session or spare running; on again warms them back
+            if (rest is ICoachWarm warm and IDisposable sessions)
+            {
+                if (value) sessions.Dispose();
+                else warm.Warm(system);
             }
             Raise();
         }
@@ -1743,7 +1797,9 @@ public sealed class CoachEngine : IDisposable
     {
         lock (_lock)
         {
+            if (!ReferenceEquals(_provider, p) && _provider is IDisposable gone) Task.Run(gone.Dispose);
             _provider = p;
+            if (!_paused) (p as ICoachWarm)?.Warm(_system);
             _state.Provider = p.Name;
             _state.Model = p.Model;
             _state.Local = _state.Local && p.IsLocal;
@@ -1763,6 +1819,7 @@ public sealed class CoachEngine : IDisposable
         {
             _setup = s;
             _system = CoachPrompt.System(s);
+            if (!_paused) (_provider as ICoachWarm)?.Warm(_system);
             _state.Goal = s.Goal;
             _state.Role = s.Role;
             _state.Style = s.StyleName;
@@ -1790,7 +1847,11 @@ public sealed class CoachEngine : IDisposable
             }
             if (r.Wake)
             {
-                if (_pending.Count == 0) _due = _o.Clock() + TimeSpan.FromSeconds(_o.CoalesceSeconds);
+                if (_pending.Count == 0)
+                {
+                    _due = _o.Clock() + TimeSpan.FromSeconds(_o.CoalesceSeconds);
+                    _triggerEnd = r.Trigger!.SpeechEnd ?? r.Trigger.At;
+                }
                 _pending.AddRange(r.Bundle);
                 _pending.Add(r.Trigger!);
             }
@@ -1838,6 +1899,9 @@ public sealed class CoachEngine : IDisposable
             _retry = 0;
             _busy = true;
             Wakes++;
+            _wakeStart = now;
+            // timed from the speech that made the wake due, not from a later line that joined it
+            _wakeEnd = wake.Count > 0 ? _triggerEnd : now;
             var known = new HashSet<string>(wake.Select(Format));
             var recent = string.Join("\n", _recent.Select(x => x.Line).Where(x => !known.Contains(x)));
             system = _system;
@@ -1857,9 +1921,16 @@ public sealed class CoachEngine : IDisposable
     private async Task RunAsync(ICoachProvider provider, List<CoachLine> wake, int retry, string system, string user, CancellationTokenSource cts)
     {
         CoachReply reply;
+        double callSeconds = 0;
+        // the real model calls of this wake: a provider that keeps a session counts its turns and plain calls itself
+        var stats = provider as ICoachCallStats;
+        var callsBefore = stats?.ModelCalls ?? 0;
+        var failedBefore = stats?.FailedCalls ?? 0;
         try
         {
+            var watch = Stopwatch.StartNew();
             reply = await provider.CompleteAsync(system, user, cts.Token).ConfigureAwait(false);
+            callSeconds = watch.Elapsed.TotalSeconds;
         }
         catch (Exception ex)
         {
@@ -1887,13 +1958,16 @@ public sealed class CoachEngine : IDisposable
                 _busy = false;
                 _call = null;
                 _failStreak++;
-                _state.Failures++;
+                // a failed call is a real model call too (a failed session turn plus its failed plain call are 2)
+                _state.Calls += stats is null ? 1 : Math.Max(1, stats.ModelCalls - callsBefore);
+                _state.Failures += stats is null ? 1 : Math.Max(1, stats.FailedCalls - failedBefore);
                 var wait = Math.Min(600, 30 * Math.Pow(2, _failStreak - 1));
                 _backoffUntil = _o.Clock() + TimeSpan.FromSeconds(wait);
                 if (retry < 2)
                 {
                     // nothing of this wake was applied: its lines go first in the next one
                     _pending.InsertRange(0, wake);
+                    _triggerEnd = _wakeEnd; // the retried lines are older than any that waited meanwhile
                     _retry = retry + 1;
                     _due = TimeSpan.Zero;
                 }
@@ -1919,13 +1993,16 @@ public sealed class CoachEngine : IDisposable
             if (!late)
             {
                 _failStreak = 0;
-                _state.Calls++;
+                // real model calls: a failed session turn answered by a plain call is 2 calls, 1 of them failed
+                _state.Calls += stats is null ? 1 : Math.Max(1, stats.ModelCalls - callsBefore);
+                if (stats is not null) _state.Failures += Math.Max(0, stats.FailedCalls - failedBefore);
                 _state.InputTokens += reply.InputTokens;
                 _state.OutputTokens += reply.OutputTokens;
                 _state.CacheReadTokens += reply.CacheReadTokens;
                 _state.CacheWriteTokens += reply.CacheWriteTokens;
                 if (reply.Estimated) _state.TokensEstimated = true;
                 cues = Apply(reply.Text, at);
+                _timings.Add(new CoachWakeTiming(_wakeEnd.TotalSeconds, _wakeStart.TotalSeconds, callSeconds, cues.Count));
                 _state.Status = Loc.F("coach_last_answer", Stamps.Of(at));
                 _calm = true;
             }
@@ -2143,8 +2220,10 @@ public sealed class CoachEngine : IDisposable
             if (_busy) _abort = true;
             inflight = _inflight;
         }
+        if (_provider is ICoachWarm and IDisposable closing) closing.Dispose(); // closed first: the cancel is a stop, not a timeout
         _life.Cancel();
         if (wasBusy) await Task.WhenAny(inflight, Task.Delay(EndWait)).ConfigureAwait(false);
+        (_provider as IDisposable)?.Dispose(); // the recording ended: its coach session closes
         lock (_lock)
         {
             if (wasBusy) _state.Status = Loc.T("coach_stopped_running");
@@ -2167,9 +2246,11 @@ public sealed class CoachEngine : IDisposable
             if (_busy) _abort = true;
             inflight = _inflight;
         }
+        if (_provider is ICoachWarm and IDisposable closing) closing.Dispose(); // closed first: the cancel is a stop, not a timeout
         try { _life.Cancel(); } catch (ObjectDisposedException) { }
         try { inflight.Wait(EndWait); }
         catch (Exception) { } // a failed call already logged itself
+        (_provider as IDisposable)?.Dispose();
     }
 }
 

@@ -266,12 +266,12 @@ public sealed class SpeechQualityTests : IDisposable
     }
 
     [Fact]
-    public void Segmenter_CutsAtPauses_SplitsLongSpeechByEightSeconds_AndSilenceNeverReachesWhisper()
+    public void Segmenter_CutsAtPauses_SplitsLongSpeechByFourSeconds_AndSilenceNeverReachesWhisper()
     {
         Assert.Empty(Segment(Recording(30), FakeSilero));
         var chunks = Segment(Recording(40, (2, 5), (5.8, 9), (12, 30)), FakeSilero);
         Assert.True(chunks.Count >= 4, $"{chunks.Count} chunks");
-        Assert.All(chunks, c => Assert.True(c.Seconds <= 8.5, $"{c.Seconds:0.0} s"));
+        Assert.All(chunks, c => Assert.True(c.Seconds <= 4.3, $"{c.Seconds:0.0} s"));
         Assert.Contains(chunks, c => c.Start.TotalSeconds < 2.1);
         // the detector failing (no Silero yet, its process crashed): loudness takes over, speech still comes through
         var seg = new KitSegmenter(LiveSource.Speaker, (_, _) => null);

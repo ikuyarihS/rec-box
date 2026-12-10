@@ -18,7 +18,7 @@ namespace RecBox.Core.Transcription;
 // Nothing here can block or slow the recording: the tap only copies a buffer into a bounded queue
 // that drops the oldest buffer when full, and Whisper runs in another process at normal priority (1.3.3: below
 // normal let any busy app starve live text). A mic piece that only repeats the system audio of the same moment is
-// skipped before decode (EchoGate), so remote speech is decoded once; pieces are cut at most ~4 s (LiveCuts).
+// skipped before decode (EchoGate), so remote speech is decoded once; pieces are cut the kit's way (LiveCuts).
 // ---------------------------------------------------------------------------------------------
 
 /// <summary>One request line to the live worker: transcribe this chunk WAV.</summary>
@@ -685,13 +685,15 @@ public sealed class LiveScrollFollow
 }
 
 /// <summary>
-/// How live text cuts speech (1.3.3, live only; the transcript after Stop is not cut by these): at a 0.35 s pause,
-/// or at the quietest gap once a piece reaches 4 s. 1.3.2 waited 0.45 s and cut at 8 s, so a line came 8 s + decode late.
+/// How live text cuts speech (1.3.5, live only; the transcript after Stop is not cut by these): the meeting kit's pause
+/// cut. Silero runs every 0.3 s once the buffer holds at least 2 s; a pause of at least 0.45 s after speech cuts 0.1 s
+/// after the speech end; a piece that reaches 4 s is cut at its latest pause within the last 1 s, else at 4 s. 1.3.3 and 1.3.4 cut at 0.35 s and
+/// at 4 s: more, shorter pieces, each paying its own decode (and language detection), so the worker fell behind.
 /// </summary>
 public static class LiveCuts
 {
-    public const double Pause = 0.35;
-    public const double MinSeg = 1.5;
+    public const double Pause = 0.45;
+    public const double MinSeg = 2.0;
     public const double MaxSeg = 4.0;
 }
 
