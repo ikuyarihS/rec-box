@@ -470,6 +470,7 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.7: Fix: the divider between the main page and the live text panel could be dragged without end, pushing the panel off the right edge of the window. It now stops where the main page reaches its smallest width.
 - 1.3.6: Redesigned main page, easier to read and shorter to scroll. The record button (a little smaller) now sits
   beside the state (Ready, Recording, Saved), the timer and the hint, instead of above them. The choices are split
   into two groups with a heading each: Sound (microphone, system audio, spoken language) and Text and coach

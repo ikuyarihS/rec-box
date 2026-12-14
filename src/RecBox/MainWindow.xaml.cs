@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
 using RecBox.Core.Transcription;
 using RecBox.ViewModels;
 using Wpf.Ui.Appearance;
@@ -14,6 +15,8 @@ public partial class MainWindow : FluentWindow
 {
     private readonly MainViewModel _vm;
     private readonly LiveScrollFollow _follow = new();
+    private double _baseMinWidth;
+    private const double LiveMinWidth = 300;
 
     public MainWindow() : this(new MainViewModel())
     {
@@ -28,12 +31,16 @@ public partial class MainWindow : FluentWindow
         _vm = vm;
         DataContext = _vm;
         InitializeComponent();
+        _baseMinWidth = MinWidth;
         FitToWorkArea(SystemParameters.WorkArea);
         ApplyLivePanel(grow: true);
         _vm.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainViewModel.LivePanelOpen)) ApplyLivePanel(grow: IsLoaded);
         };
+        // the splitter may never push the live panel past the window edge: the cap follows the window's own size
+        // (maximize, restore, a resize after a drag), never the grid's, which grows with the column it holds
+        SizeChanged += (_, _) => CapLiveColumn();
         LiveSplitter.DragCompleted += (_, _) =>
         {
             if (LiveColumn.ActualWidth > 0) _vm.LivePanelWidth = LiveColumn.ActualWidth;
@@ -70,12 +77,51 @@ public partial class MainWindow : FluentWindow
         var was = LiveColumn.ActualWidth;
         LivePanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         LiveSplitter.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        LiveColumn.MinWidth = open ? 300 : 0;
+        LiveColumn.MinWidth = open ? LiveMinWidth : 0;
+        LiveColumn.MaxWidth = double.PositiveInfinity;
         LiveColumn.Width = new GridLength(open ? width : 0);
-        if (!grow || WindowState != WindowState.Normal) return;
+        // with the panel open the window never gets narrower than the main page plus the smallest panel
+        // the window width is read before MinWidth changes: raising MinWidth on a shown window resizes it at once
         var area = SystemParameters.WorkArea;
-        if (open) Width = Math.Min(Width + width + 5, Math.Max(MinWidth, area.Width));
-        else if (was > 0) Width = Math.Max(MinWidth, Width - was - 5);
+        var openMin = _baseMinWidth + LiveMinWidth + LiveSplitter.Width;
+        var newMin = open ? (area.Width > 0 ? Math.Min(openMin, Math.Max(_baseMinWidth, area.Width)) : openMin) : _baseMinWidth;
+        var before = Width;
+        if (!open) MinWidth = newMin; // lower it first, or the shrink below would stop at the open minimum
+        if (grow && WindowState == WindowState.Normal)
+        {
+            if (open) Width = Math.Min(before + width + 5, Math.Max(newMin, area.Width));
+            // the column's ActualWidth comes back layout-rounded (399.67 for 400 at 150%): round it, or each
+            // close leaves the window a pixel wider
+            else if (was > 0) Width = Math.Max(newMin, before - Math.Round(was) - 5);
+        }
+        if (open) MinWidth = newMin; // raise it after the grow, so the main page keeps its width
+        // after the window has grown and been laid out: capping now would measure the old, narrower window
+        Dispatcher.BeginInvoke(CapLiveColumn, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    /// <summary>
+    /// Room for the live column = the width the window really gives its content - the frame inset on both sides - main
+    /// column minimum - splitter. Without this cap a drag to the left grows the pixel-sized live column without
+    /// end and pushes it off the right edge. The room is read from the layout slot of the window's own child (the
+    /// rect the window hands it), not from ActualWidth: a grid is arranged at least at its desired size, so its
+    /// ActualWidth grows with the column and never shows the overflow. MaxWidth only clamps: the saved Width is
+    /// kept, so the panel gets its width back when the window grows again.
+    /// </summary>
+    private void CapLiveColumn()
+    {
+        if (!_vm.LivePanelOpen || !IsLoaded || VisualTreeHelper.GetChildrenCount(this) == 0
+            || VisualTreeHelper.GetChild(this, 0) is not FrameworkElement chrome)
+        {
+            LiveColumn.MaxWidth = double.PositiveInfinity;
+            return;
+        }
+        var slot = LayoutInformation.GetLayoutSlot(chrome).Width;
+        if (slot <= 0) return;
+        // the window's frame insets the content the same on both sides (wider while maximized): take it off twice
+        var inset = Math.Max(0, BodyGrid.TranslatePoint(new Point(0, 0), chrome).X);
+        var room = Math.Max(0, slot - 2 * inset - MainColumn.MinWidth - LiveSplitter.Width);
+        LiveColumn.MinWidth = Math.Min(LiveMinWidth, room);
+        LiveColumn.MaxWidth = room;
     }
 
     private void OnLiveScrollChanged(object sender, ScrollChangedEventArgs e)

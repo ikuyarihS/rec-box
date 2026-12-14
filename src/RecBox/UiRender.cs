@@ -149,7 +149,8 @@ public static class UiRender
                     Left = -32000,
                     Top = -32000,
                 };
-                if (narrow) window.Width = window.MinWidth + (panel ? NarrowPanelWidth + 5 : 0);
+                // with the panel open the window's MinWidth already holds the smallest panel and the splitter
+                if (narrow) window.Width = window.MinWidth;
                 NoHandle(window, "after it was built");
                 var name = $"{lang}-{theme.ToString().ToLowerInvariant()}-{state}{(panel ? "-live-panel" : "")}{(narrow ? "-narrow" : "")}.png";
                 Step($"shoot {name}");
