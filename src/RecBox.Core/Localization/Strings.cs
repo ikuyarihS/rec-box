@@ -248,7 +248,7 @@ public static class Strings
         ("close_tx_keep", "Keep running", "Tiếp tục chạy"),
         ("close_tx_stop", "Stop and resume later", "Dừng, tiếp tục sau"),
         ("close_tx_cancel", "Cancel", "Hủy"),
-        ("x_lang_search_ph", "Search languages (English or native name)", "Tìm ngôn ngữ (tên tiếng Anh hoặc tên gốc)"),
+        ("x_lang_search_ph", "Search languages (English or native name)", "Tìm theo tên tiếng Anh hoặc tên gốc"),
         ("x_lang_none", "None checked: Auto finds the language on the first speech and keeps it.", "Chưa chọn ngôn ngữ nào: Tự động nhận ra ngôn ngữ ở câu nói đầu tiên và giữ nguyên."),
         ("x_lang_hint", "One checked: that language. Two or more: the full transcript decodes each 30 s piece in each checked language and keeps the surer one.", "Chọn một: dùng ngôn ngữ đó. Chọn hai trở lên: bản chép lời đầy đủ giải mã mỗi đoạn 30 giây bằng từng ngôn ngữ đã chọn và giữ kết quả chắc chắn hơn."),
         ("x_lang_clear", "Clear all", "Bỏ chọn tất cả"),
@@ -593,6 +593,17 @@ public static class Strings
         ("x_jump_name", "Jump to the latest live text", "Đến phụ đề mới nhất"),
         ("x_update_ready", "Update ready", "Bản cập nhật đã sẵn sàng"),
         ("x_update_restart", "Restart RecBox to finish updating.", "Khởi động lại RecBox để hoàn tất cập nhật."),
+        // 1.3.6 main page: two sections, the language list opens in place
+        ("x_sec_sound", "Sound", "Âm thanh"),
+        ("x_sec_text", "Text and coach", "Văn bản và trợ lý"),
+        ("x_lang_change", "Change", "Đổi"),
+        ("x_lang_change_name", "Change the spoken languages", "Đổi ngôn ngữ nói"),
+        ("x_lang_done", "Done", "Xong"),
+        ("x_lang_done_name", "Close the language list", "Đóng danh sách ngôn ngữ"),
+        ("x_device_locked", "The device is set for this recording; change it after Stop.", "Thiết bị đã chọn cho bản ghi này; đổi sau khi Dừng."),
+        ("tx_percent", "{0}% done", "Đã xong {0}%"),
+        ("tx_percent_soon", "{0}% done, under a minute left", "Đã xong {0}%, còn dưới một phút"),
+        ("tx_percent_left", "{0}% done, about {1} min left", "Đã xong {0}%, còn khoảng {1} phút"),
     };
 
     /// <summary>Key to (English, Vietnamese). A key written twice is a mistake: it throws at startup and in the tests.</summary>

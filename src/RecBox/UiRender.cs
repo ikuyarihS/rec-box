@@ -130,10 +130,13 @@ public static class UiRender
             Wpf.Ui.Appearance.ApplicationAccentColorManager.Apply(Wpf.Ui.Appearance.ApplicationAccentColorManager.GetColorizationColor(), theme);
             await SettleAsync();
             foreach (var lang in Core.Loc.Languages)
-            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("transcribing", false), ("idle", true), ("coach", true) })
+            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("transcribing", false), ("idle", true), ("coach", true), ("languages", false) })
+            foreach (var narrow in new[] { false, true })
             {
-                Step($"{lang} {theme} {state} panel={panel}: view model");
+                Step($"{lang} {theme} {state} panel={panel} narrow={narrow}: view model");
                 var vm = new MainViewModel();
+                // narrow: the window at its smallest width (the live text panel at its smallest too)
+                if (narrow) vm.LivePanelWidth = NarrowPanelWidth;
                 Core.Loc.Instance.Set(lang); // after the view model: the switch is applied live, like the title bar's buttons
                 vm.ShowPreview(state, panel);
                 Step($"window (mic {vm.MicEnabled}, system audio {vm.SpeakerEnabled}, transcript {vm.TranscribeEnabled}, live {vm.LiveEnabled})");
@@ -146,8 +149,9 @@ public static class UiRender
                     Left = -32000,
                     Top = -32000,
                 };
+                if (narrow) window.Width = window.MinWidth + (panel ? NarrowPanelWidth + 5 : 0);
                 NoHandle(window, "after it was built");
-                var name = $"{lang}-{theme.ToString().ToLowerInvariant()}-{state}{(panel ? "-live-panel" : "")}.png";
+                var name = $"{lang}-{theme.ToString().ToLowerInvariant()}-{state}{(panel ? "-live-panel" : "")}{(narrow ? "-narrow" : "")}.png";
                 Step($"shoot {name}");
                 // the coach picture shows its row and the meeting setup on the main page (further down the page)
                 shots.Add(await ShootAsync(window, Path.Combine(outDir, name), state == "coach" ? window.ScrollToCoachSetup : null));
@@ -157,11 +161,117 @@ public static class UiRender
                 vm.Detach();
             }
         }
-        Step("done");
+        Step($"done: {_clipped} clipped texts in {shots.Count} pictures");
         var visible = VisibleTopLevelWindows();
         Console.WriteLine(string.Join(Environment.NewLine, shots));
         Console.WriteLine($"visible top-level windows of this process: {visible}");
+        Console.WriteLine($"clipped texts: {_clipped}");
         return visible == 0 ? 0 : 2;
+    }
+
+    private const double NarrowPanelWidth = 300;
+    private static int _clipped;
+
+    /// <summary>
+    /// Text that does not fit on one line: a single-line text whose text is wider than its box (cut or "..."), or a text
+    /// that runs past the right edge of the picture. Also any other element WPF had to cut because its box got less room
+    /// than it needs (a chip and its X, a text box's placeholder, a button): layout marks those for clipping. Each one
+    /// goes to render.log; the count prints at the end.
+    /// </summary>
+    private static void AuditText(FrameworkElement root, string name)
+    {
+        var dpi = VisualTreeHelper.GetDpi(root).PixelsPerDip;
+        var n = 0;
+        var seen = 0;
+        void Walk(DependencyObject d)
+        {
+            if (d is UIElement { IsVisible: false }) return;
+            if (d is System.Windows.Controls.TextBlock tb && tb.ActualWidth > 0 && !string.IsNullOrWhiteSpace(tb.Text))
+            {
+                seen++;
+                var problem = "";
+                if (tb.TextWrapping == TextWrapping.NoWrap)
+                {
+                    var ft = new FormattedText(tb.Text, System.Globalization.CultureInfo.CurrentUICulture, tb.FlowDirection,
+                        new Typeface(tb.FontFamily, tb.FontStyle, tb.FontWeight, tb.FontStretch), tb.FontSize, Brushes.Black, dpi);
+                    var room = tb.ActualWidth - tb.Padding.Left - tb.Padding.Right;
+                    if (ft.WidthIncludingTrailingWhitespace > room + 1) problem = $"needs {ft.WidthIncludingTrailingWhitespace:0} px, has {room:0}";
+                }
+                try
+                {
+                    var right = tb.TransformToAncestor(root).TransformBounds(new Rect(0, 0, tb.ActualWidth, tb.ActualHeight)).Right;
+                    if (right > root.ActualWidth + 1) problem += $" past the right edge ({right:0} of {root.ActualWidth:0})";
+                    // cut by a box around it (a picker's value box, a header beside its chevron): the text's right edge
+                    // lies past the right edge of a parent that clips it
+                    else if (tb.TextTrimming == TextTrimming.None)
+                        for (var up = VisualTreeHelper.GetParent(tb) as FrameworkElement; up is not null && !ReferenceEquals(up, root);
+                             up = VisualTreeHelper.GetParent(up) as FrameworkElement)
+                        {
+                            if (up is ScrollContentPresenter) break; // scrolled content is meant to be larger than its view
+                            var r = tb.TransformToAncestor(up).TransformBounds(new Rect(0, 0, tb.ActualWidth, tb.ActualHeight)).Right;
+                            if ((up.ClipToBounds || VisualTreeHelper.GetClip(up) is not null || up is ContentPresenter) && r > up.ActualWidth + 1)
+                            {
+                                problem += $" cut by {up.GetType().Name} ({r:0} of {up.ActualWidth:0})";
+                                break;
+                            }
+                        }
+                }
+                catch (InvalidOperationException) { }
+                if (problem == "" && CutByLayout(tb, root) is { } cut) problem = cut;
+                if (problem != "")
+                {
+                    n++;
+                    Step($"  clipped in {name}: '{tb.Text}' {problem}");
+                }
+            }
+            else if (d is FrameworkElement fe && d is not System.Windows.Controls.TextBlock && CutByLayout(fe, root) is { } cut)
+            {
+                n++;
+                Step($"  clipped in {name}: {Describe(fe)} {cut}");
+            }
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) Walk(VisualTreeHelper.GetChild(d, i));
+        }
+        Walk(root);
+        Step($"  text check: {seen} texts, {n} clipped");
+        _clipped += n;
+    }
+
+    /// <summary>
+    /// "cut by layout (...)" when layout gave the element a box smaller than what it draws (WPF then clips it to the box:
+    /// a chip's X, a text box's placeholder), else null. Skipped: what is meant to be larger than its view (the content
+    /// of a scroll view, the moving parts of a progress bar, a scroll bar or a switch knob).
+    /// </summary>
+    private static string? CutByLayout(FrameworkElement e, FrameworkElement root)
+    {
+        if (e.ActualWidth <= 0 || e.ActualHeight <= 0) return null;
+        if (System.Windows.Controls.Primitives.LayoutInformation.GetLayoutClip(e) is not { } clip) return null;
+        // the content of a scroll view (the page, a text box's text) is meant to be larger than the view
+        if (e is ScrollContentPresenter || VisualTreeHelper.GetParent(e) is ScrollContentPresenter) return null;
+        for (DependencyObject? up = e; up is not null && !ReferenceEquals(up, root); up = VisualTreeHelper.GetParent(up))
+            if (up is System.Windows.Controls.Primitives.ScrollBar or System.Windows.Controls.ProgressBar or Wpf.Ui.Controls.ToggleSwitch)
+                return null;
+        var ink = VisualTreeHelper.GetContentBounds(e);
+        var below = VisualTreeHelper.GetDescendantBounds(e);
+        if (ink.IsEmpty) ink = below; else if (!below.IsEmpty) ink.Union(below);
+        if (ink.IsEmpty) return null;
+        var box = clip.Bounds;
+        var over = Math.Max(Math.Max(ink.Right - box.Right, box.Left - ink.Left), Math.Max(ink.Bottom - box.Bottom, box.Top - ink.Top));
+        return over > 1 ? $"cut by layout (draws {ink.Width:0} x {ink.Height:0} px in a {box.Width:0} x {box.Height:0} px box)" : null;
+    }
+
+    /// <summary>A short name for a cut element in render.log: its type, name and the first text inside it.</summary>
+    private static string Describe(FrameworkElement e)
+    {
+        string? text = null;
+        void Find(DependencyObject d)
+        {
+            if (text is not null) return;
+            if (d is System.Windows.Controls.TextBlock { Text: { Length: > 0 } t }) { text = t; return; }
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) Find(VisualTreeHelper.GetChild(d, i));
+        }
+        Find(e);
+        if (text is null && e is Wpf.Ui.Controls.TextBox { PlaceholderText: { Length: > 0 } ph }) text = ph;
+        return $"{e.GetType().Name}{(string.IsNullOrEmpty(e.Name) ? "" : " " + e.Name)} '{text ?? ""}'";
     }
 
     private static string? _trace;
@@ -288,6 +398,7 @@ public static class UiRender
                 host.UpdateLayout();
                 await SettleAsync();
             }
+            AuditText(host, Path.GetFileName(path));
             Step("  render");
             const double scale = 1.5;
             var bmp = new RenderTargetBitmap((int)(width * scale), (int)(height * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
@@ -330,6 +441,7 @@ public static class UiRender
             await SettleAsync();
         }
         var root = (FrameworkElement)window.Content;
+        AuditText(root, Path.GetFileName(path));
         const double scale = 1.5;
         var w = root.ActualWidth;
         var h = root.ActualHeight;

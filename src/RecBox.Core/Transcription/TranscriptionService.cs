@@ -467,7 +467,7 @@ public static class TranscriptionService
     /// <param name="language">The language chosen at Stop (the live screen's picker, or what live text detected); null: Settings.</param>
     public static async Task<TranscriptInfo> TranscribeSessionAsync(string dir, SessionManifest manifest, AppSettings settings,
         IProgress<string>? progress, CancellationToken ct, WorkerRunner? runner = null, HardwareProfile? hardware = null, string? language = null,
-        double? partSeconds = null)
+        double? partSeconds = null, IProgress<double>? fraction = null)
     {
         runner ??= WorkerRunner.Default;
         hardware ??= HardwareProbe.Measure();
@@ -547,6 +547,8 @@ public static class TranscriptionService
             var trackProgress = new Progress<int>(n =>
             {
                 if (n >= 1 && n <= names.Count) progress?.Report(Loc.F("tx_transcribing", names[n - 1]));
+                // one track: nothing to count until it is done (the bar stays a moving bar)
+                if (n >= 1 && n <= names.Count && names.Count > 1) fraction?.Report((double)(n - 1) / names.Count);
             });
             var gpu = choice.Gpu;
             Log.Info($"session {manifest.Id}: transcription start, model {model.Key}, {(gpu ? "GPU (Vulkan) first" : "CPU")}, " +
@@ -614,6 +616,8 @@ public static class TranscriptionService
                     progress?.Report(Loc.F("tx_resumed", already, plan.Count));
                 }
                 WorkerOutcome? last = null;
+                var doneParts = already;
+                fraction?.Report((double)doneParts / plan.Count);
                 for (var i = 0; i < plan.Count; i++)
                 {
                     var p = plan[i];
@@ -673,6 +677,7 @@ public static class TranscriptionService
                     }
                     cp.Done[key] = segs;
                     cp.Save(dir);
+                    fraction?.Report((double)++doneParts / plan.Count);
                     // the part is in the checkpoint: its cut audio is not needed again (a 72 min mixed run kept ~150 MB)
                     var stem = $"part-{p.Track}-{p.Index}";
                     foreach (var f in temp.Where(t => Path.GetFileName(t) is var n && (n == stem + ".whisper-tmp.wav" || n.StartsWith(stem + "-"))).ToList())

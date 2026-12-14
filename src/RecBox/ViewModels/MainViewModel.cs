@@ -441,6 +441,11 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _liveEngineText = "";
     [ObservableProperty] private bool _isTranscribing;
     [ObservableProperty] private string? _transcribeProgress;
+    /// <summary>The transcript's share done (0-100) once it can be counted (two tracks, or parts of a long recording).</summary>
+    [ObservableProperty] private double _transcribePercent;
+    [ObservableProperty] private bool _transcribeHasPercent;
+    /// <summary>"42% done, about 6 min left" (the time once two counts are 5 s or more apart).</summary>
+    [ObservableProperty] private string? _transcribeEtaText;
 
     public bool CanEditSources => !IsRecording && !IsBusy;
 
@@ -549,6 +554,17 @@ public partial class MainViewModel : ObservableObject
     private void ClearLanguages()
     {
         foreach (var c in CheckedLanguages.ToList()) c.IsChecked = false;
+    }
+
+    /// <summary>The spoken language list (search and boxes) opens in place under the chips; closed by default.</summary>
+    [ObservableProperty] private bool _languagePickerOpen;
+
+    /// <summary>Change opens the list, Done closes it and clears the search, so it opens on the full list next time.</summary>
+    [RelayCommand]
+    private void ToggleLanguagePicker()
+    {
+        LanguagePickerOpen = !LanguagePickerOpen;
+        if (!LanguagePickerOpen) LanguageSearch = "";
     }
 
     partial void OnLanguageSearchChanged(string value)
@@ -1222,16 +1238,29 @@ public partial class MainViewModel : ObservableObject
             TranscribeProgress = m;
             if (LastSessionDir == dir) TranscriptText = m;
         });
+        // the bar moves (no percent) until a real share above 0 is known: a first report of 0 only starts the clock
+        var counted = new TranscriptProgress();
+        var fraction = new Progress<double>(f =>
+        {
+            if (!counted.Report(f, DateTime.UtcNow)) return;
+            var (share, left) = (counted.Fraction, counted.Left);
+            TranscribeHasPercent = true;
+            TranscribePercent = counted.Percent;
+            Say(nameof(TranscribeEtaText), () => TranscriptEta.Text(share, left));
+        });
         TranscriptInfo info;
         try
         {
-            info = await Task.Run(() => TranscriptionService.TranscribeSessionAsync(dir, manifest, settings, progress, cts.Token, language: language));
+            info = await Task.Run(() => TranscriptionService.TranscribeSessionAsync(dir, manifest, settings, progress, cts.Token, language: language, fraction: fraction));
         }
         finally
         {
             _transcriptCts = null;
             IsTranscribing = false;
             TranscribeProgress = null;
+            TranscribeHasPercent = false;
+            TranscribePercent = 0;
+            Say(nameof(TranscribeEtaText), () => null);
         }
         if (info.GpuFailed == true && UseGpu)
             TurnOffGpu(info.RuntimeNote ?? Loc.T("tx_gpu_failed_short"));
@@ -2318,14 +2347,26 @@ public partial class MainViewModel : ObservableObject
             IsBusy = false;
             IsTranscribing = false;
             TranscribeProgress = null;
+            TranscribeHasPercent = false;
+            TranscribePercent = 0;
+            Say(nameof(TranscribeEtaText), () => null);
             TranscriptText = null;
             SetIdleTexts();
             ElapsedText = "00:00:00";
             MicLevel = SpeakerLevel = 0;
-            UpdateLanguagePicked(null);
             ClearCoachView();
             CoachEnabled = state == "coach";
             CoachSetupOpen = state == "coach";
+            // "languages": the spoken language list open, with two languages checked (a mixed meeting)
+            LanguagePickerOpen = state == "languages";
+            LanguageSearch = "";
+            // through the same path as a click on each box, Vietnamese first, so the language, the chips and the line
+            // under them are what a person who checked these two would see
+            foreach (var c in LanguageChecks) c.IsChecked = false;
+            if (state == "languages")
+                foreach (var code in new[] { "vi", "en" })
+                    if (LanguageChecks.FirstOrDefault(x => x.Code == code) is { } c) c.IsChecked = true;
+            UpdateLanguagePicked(null);
             ShowCoachTab = state == "coach";
             if (state == "coach")
             {
@@ -2393,6 +2434,10 @@ public partial class MainViewModel : ObservableObject
                 IsTranscribing = true;
                 Say(nameof(TranscribeProgress), () => Loc.F("tx_transcribing", Loc.T("tx_track_speaker")));
                 Say(nameof(TranscriptText), () => Loc.F("tx_transcribing", Loc.T("tx_track_speaker")));
+                // 18 min, two tracks in two parts each: 3 of 4 parts done after 2 min 10 s
+                TranscribeHasPercent = true;
+                TranscribePercent = 75;
+                Say(nameof(TranscribeEtaText), () => TranscriptEta.Text(0.75, TranscriptEta.Left(0.25, 0.75, TimeSpan.FromSeconds(130))));
                 Say(nameof(LiveLag), () => Loc.T("lag_stopped"));
                 Say(nameof(LiveStatus), () => Loc.F("live_saved", 214));
             }

@@ -10,9 +10,10 @@ The interface is in English or Vietnamese (Tiếng Việt). It follows the Windo
 restart, and RecBox remembers the choice (also under Settings, Interface). The coach's own output language is a
 separate setting.
 
-New in 1.3.5: live text cuts speech the meeting kit's way (a piece ends at a pause of 0.45 s, at most about 4 s:
-cut at the latest pause near 4 s, or at 4 s),
-and the live coach keeps one Claude Code session open with a warm spare, so a cue does not wait for a cold start.
+New in 1.3.6: a cleaner main page. The record button sits beside its state, timer and hint, so the top of the window
+shows what is happening at a glance. The choices are in two groups, Sound (microphone, system audio, spoken language)
+and Text and coach (transcript, live text, coach, translation). The spoken language list opens with Change and closes
+with Done; the languages picked and what Auto found stay in view.
 See the Changelog for details.
 
 ## Use it
@@ -21,7 +22,7 @@ See the Changelog for details.
 2. Press the big red button, or **Space**. Press it again to stop.
 3. Click **Open** to see the files, or the copy button to copy the folder path.
 
-Pick what to record under **Record from**:
+Pick what to record under **Sound** on the main page:
 
 | Source | What it records | Device list |
 |---|---|---|
@@ -170,7 +171,7 @@ down (or press **Jump to latest**). **Copy all** copies the lines; **Translate t
 - Live text is on when "Transcribe after each recording" is on, unless you turn it off (main screen or the panel).
   Turning it on downloads the models it needs once (and Silero, the speech detector, 0.9 MB).
 - Spoken language: **Auto** listens to about the first minute of speech (the other side counts more than your
-  mic), picks the language by a vote and keeps it for the recording; or pick one (Vietnamese, English, ...), or
+  mic), picks the language by a vote and keeps it for the recording; or click **Change** and check one (Vietnamese, English, ...), or
   **Vietnamese + English** (English only where Whisper is sure, p 0.8 or more). The screen says what was picked and
   why; a change applies from the next piece of speech, and the transcript after Stop uses the language at Stop.
   Both are saved in `session.json` and `live-transcript.json`.
@@ -469,6 +470,24 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.6: Redesigned main page, easier to read and shorter to scroll. The record button (a little smaller) now sits
+  beside the state (Ready, Recording, Saved), the timer and the hint, instead of above them. The choices are split
+  into two groups with a heading each: Sound (microphone, system audio, spoken language) and Text and coach
+  (transcript after Stop, live text, live coach, Translate to). The spoken language search and list are folded:
+  Change opens them in place, Done closes them (and clears the search); the checked languages and what Auto picked
+  stay in view; the checked languages and the list use the whole row width, so nothing is cut at the smallest
+  window. The English / Tiếng Việt switch in the title bar and the Live text / Coach tabs show the picked one filled
+  with the accent colour, in light and dark. The live text panel's status
+  pill and its on/off switch have their own line, so they never run under the copy and hide buttons, and the spoken
+  language box there is full width. A value too long for its box ends in "..." with the whole value on hover. While
+  recording, the microphone and system audio show the device in plain readable text (the picker comes back after
+  Stop). Writing the transcript shows a progress bar next to Cancel: it moves until the first part or track is done,
+  then shows the percent done (rounded down, so 100% only when done) and about how long is left once that can be told
+  (a recording in parts or with two tracks). The coach's "Say or ask now" card has a
+  plain border and a heading. The language list and the coach's meeting setup fade in when they open. Nothing was removed: recording, live text, the
+  coach, Translate, settings, the tray, update checks and the replay tool work as before. The screenshots
+  (`--render-ui`) now also draw each view at the window's smallest width and the open language list, and log any
+  text that does not fit its line and anything else the layout cuts (a chip, a search box's hint).
 - 1.3.5: Back to basics, the meeting kit's way. Live text cuts speech like the kit: a pause of 0.45 s or more after
   speech ends a piece (cut 0.1 s after the speech), the speech check runs every 0.3 s once 2 s are buffered, and a
   piece that reaches 4 s is cut at its latest pause that ends within its last 1 s (0.05 s after it), else at 4 s.

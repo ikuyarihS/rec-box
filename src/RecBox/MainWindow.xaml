@@ -25,8 +25,8 @@
     <ui:FluentWindow.Resources>
         <!-- The record button: a ring that breathes while recording, a dot that becomes a stop square -->
         <Style x:Key="RecordButton" TargetType="Button">
-            <Setter Property="Width" Value="136" />
-            <Setter Property="Height" Value="136" />
+            <Setter Property="Width" Value="112" />
+            <Setter Property="Height" Value="112" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Template">
@@ -39,18 +39,18 @@
                                     <ScaleTransform x:Name="PulseScale" ScaleX="0.86" ScaleY="0.86" />
                                 </Ellipse.RenderTransform>
                             </Ellipse>
-                            <Ellipse x:Name="Track" Margin="10" Stroke="{DynamicResource ControlStrokeColorDefaultBrush}"
+                            <Ellipse x:Name="Track" Margin="8" Stroke="{DynamicResource ControlStrokeColorDefaultBrush}"
                                      StrokeThickness="1" Fill="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
-                            <Ellipse x:Name="Focus" Margin="4" Stroke="{DynamicResource TextFillColorPrimaryBrush}"
+                            <Ellipse x:Name="Focus" Margin="3" Stroke="{DynamicResource TextFillColorPrimaryBrush}"
                                      StrokeThickness="2" Opacity="0" />
-                            <Grid x:Name="Face" Margin="22" RenderTransformOrigin="0.5,0.5">
+                            <Grid x:Name="Face" Margin="18" RenderTransformOrigin="0.5,0.5">
                                 <Ellipse x:Name="Disc" Fill="{StaticResource RecBrush}">
                                     <Ellipse.Effect>
-                                        <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.28" Color="#7A1A14" />
+                                        <DropShadowEffect BlurRadius="12" ShadowDepth="3" Direction="270" Opacity="0.28" Color="#7A1A14" />
                                     </Ellipse.Effect>
                                 </Ellipse>
-                                <Ellipse x:Name="Dot" Width="34" Height="34" Fill="White" />
-                                <Rectangle x:Name="Square" Width="32" Height="32" RadiusX="6" RadiusY="6" Fill="White" Visibility="Collapsed" />
+                                <Ellipse x:Name="Dot" Width="28" Height="28" Fill="White" />
+                                <Rectangle x:Name="Square" Width="26" Height="26" RadiusX="5" RadiusY="5" Fill="White" Visibility="Collapsed" />
                             </Grid>
                         </Grid>
                         <ControlTemplate.Triggers>
@@ -113,6 +113,28 @@
         <!-- one row of "this recording": icon, title, what it is set to (and what Auto picked), the control on the right -->
         <Style x:Key="ChoiceRow" TargetType="Grid">
             <Setter Property="Margin" Value="16,12,12,12" />
+        </Style>
+
+        <!-- a picker's value: one line, an ellipsis when it does not fit, the full text on hover -->
+        <DataTemplate x:Key="NameTrim">
+            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+        </DataTemplate>
+
+        <!-- a part that opens in place fades in (167 ms, decelerate; DESIGN.md motion) -->
+        <Style x:Key="Reveal" TargetType="FrameworkElement">
+            <Style.Triggers>
+                <Trigger Property="IsVisible" Value="True">
+                    <Trigger.EnterActions>
+                        <BeginStoryboard>
+                            <Storyboard>
+                                <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.167">
+                                    <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                </DoubleAnimation>
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </Trigger.EnterActions>
+                </Trigger>
+            </Style.Triggers>
         </Style>
     </ui:FluentWindow.Resources>
 
@@ -187,47 +209,45 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- status + live text + settings -->
-                <Grid Grid.Row="0" Margin="0,4,0,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse Width="8" Height="8" Margin="2,0,8,0" Fill="{StaticResource RecBrush}"
-                                 Visibility="{Binding IsRecording, Converter={StaticResource BoolToVis}}" />
-                        <TextBlock Text="{Binding StatusText}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
-                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                        <!-- one click opens or closes the live text panel beside this page, also while recording -->
-                        <ui:Button x:Name="LiveTextButton" Appearance="Transparent" Padding="8,6" Margin="0,0,4,0"
-                                   Icon="{ui:SymbolIcon ClosedCaption24}" Content="{l:T x_live_text}"
-                                   ToolTip="{l:T x_live_text_tip}" AutomationProperties.Name="{l:T x_live_text_name}"
-                                   Command="{Binding OpenLiveCommand}" />
-                        <ui:Button Appearance="Transparent" Padding="8"
-                                   Icon="{ui:SymbolIcon Settings24}" ToolTip="{l:T x_settings_tip}"
-                                   AutomationProperties.Name="{l:T x_settings}"
-                                   IsEnabled="{Binding IsBusy, Converter={StaticResource InvBool}}"
-                                   Command="{Binding ToggleSettingsCommand}" />
-                    </StackPanel>
-                </Grid>
+                <!-- page actions: the live text panel and settings, always in the same place -->
+                <StackPanel Grid.Row="0" Margin="0,4,0,0" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <!-- one click opens or closes the live text panel beside this page, also while recording -->
+                    <ui:Button x:Name="LiveTextButton" Appearance="Transparent" Padding="8,6" Margin="0,0,4,0"
+                               Icon="{ui:SymbolIcon ClosedCaption24}" Content="{l:T x_live_text}"
+                               ToolTip="{l:T x_live_text_tip}" AutomationProperties.Name="{l:T x_live_text_name}"
+                               Command="{Binding OpenLiveCommand}" />
+                    <ui:Button Appearance="Transparent" Padding="8"
+                               Icon="{ui:SymbolIcon Settings24}" ToolTip="{l:T x_settings_tip}"
+                               AutomationProperties.Name="{l:T x_settings}"
+                               IsEnabled="{Binding IsBusy, Converter={StaticResource InvBool}}"
+                               Command="{Binding ToggleSettingsCommand}" />
+                </StackPanel>
 
-                <!-- hero: button + timer -->
-                <StackPanel Grid.Row="1" Margin="0,8,0,0" HorizontalAlignment="Center">
+                <!-- hero: the record button, and beside it what is happening (state, time, what to do next) -->
+                <Grid Grid.Row="1" Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
                     <Button Style="{StaticResource RecordButton}"
                             Command="{Binding ToggleRecordCommand}"
                             IsEnabled="{Binding IsBusy, Converter={StaticResource InvBool}}"
                             AutomationProperties.Name="{Binding RecordButtonName}"
                             ToolTip="{Binding RecordButtonName}" />
-                    <TextBlock Text="{Binding ElapsedText}" Margin="0,10,0,0" HorizontalAlignment="Center"
-                               FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="36" FontWeight="SemiBold"
-                               Typography.NumeralAlignment="Tabular"
-                               Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                    <TextBlock Text="{Binding HintText}" Margin="0,2,0,0" HorizontalAlignment="Center"
-                               TextAlignment="Center" MaxWidth="380" TextTrimming="CharacterEllipsis"
-                               Style="{StaticResource Caption}" />
-                </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="20,0,0,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Margin="0,1,8,0" VerticalAlignment="Center" Fill="{StaticResource RecBrush}"
+                                     Visibility="{Binding IsRecording, Converter={StaticResource BoolToVis}}" />
+                            <TextBlock Text="{Binding StatusText}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding ElapsedText}" Margin="0,0,0,0"
+                                   FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="40" FontWeight="SemiBold"
+                                   Typography.NumeralAlignment="Tabular"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                        <TextBlock Text="{Binding HintText}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Grid>
 
                 <!-- messages -->
                 <StackPanel Grid.Row="2" Margin="0,8,0,0">
@@ -251,7 +271,12 @@
                             <TextBlock Text="{l:T x_writing_transcript}" Style="{StaticResource Body}" FontWeight="SemiBold" />
                             <TextBlock Text="{Binding TranscribeProgress}" Style="{StaticResource Caption}" Margin="0,2,0,6"
                                        TextTrimming="CharacterEllipsis" />
-                            <ProgressBar Height="4" IsIndeterminate="True" />
+                            <ProgressBar Height="4" Maximum="100" Value="{Binding TranscribePercent}"
+                                         IsIndeterminate="{Binding TranscribeHasPercent, Converter={StaticResource InvBool}}"
+                                         AutomationProperties.Name="{Binding TranscribeEtaText}" />
+                            <TextBlock Text="{Binding TranscribeEtaText}" Style="{StaticResource Caption}" Margin="0,6,0,0"
+                                       Typography.NumeralAlignment="Tabular"
+                                       Visibility="{Binding TranscribeEtaText, Converter={StaticResource NullToVis}}" />
                             <TextBlock Text="{l:T x_record_meanwhile}" Style="{StaticResource Caption}" Margin="0,6,0,0" />
                         </StackPanel>
                         <ui:Button Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center" Content="{l:T x_cancel}"
@@ -262,25 +287,28 @@
 
                 <!-- this recording: every per-recording choice, one click each, with what it is set to -->
                 <StackPanel Grid.Row="4">
-                    <TextBlock Text="{l:T x_this_recording}" Style="{StaticResource SectionHeader}" Margin="2,12,0,8" />
+                    <TextBlock Text="{l:T x_sec_sound}" Style="{StaticResource SectionHeader}" Margin="2,20,0,8" />
                     <Border Style="{StaticResource Panel}">
                         <StackPanel>
                             <!-- mic -->
-                            <Grid Style="{StaticResource ChoiceRow}" Margin="16,14,12,12">
+                            <Grid Style="{StaticResource ChoiceRow}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="Mic24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="Mic24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_mic}" Style="{StaticResource Body}" FontWeight="SemiBold" />
                                     <TextBlock Text="{l:T x_mic_sub}" Style="{StaticResource Caption}" Margin="0,1,0,8" />
                                     <ComboBox ItemsSource="{Binding MicDevices}" SelectedItem="{Binding SelectedMicDevice}"
-                                              DisplayMemberPath="Name"
-                                              IsEnabled="{Binding CanEditSources}" AutomationProperties.Name="{l:T x_mic_device}"
-                                              ToolTip="{l:T x_mic_tip}" />
+                                              ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name"
+                                              Visibility="{Binding CanEditSources, Converter={StaticResource BoolToVis}}"
+                                              AutomationProperties.Name="{l:T x_mic_device}" ToolTip="{l:T x_mic_tip}" />
+                                    <TextBlock Text="{Binding SelectedMicDevice.Name}" Style="{StaticResource Body}" TextWrapping="NoWrap"
+                                               TextTrimming="CharacterEllipsis" ToolTip="{l:T x_device_locked}"
+                                               Visibility="{Binding CanEditSources, Converter={StaticResource InvBoolToVis}}" />
                                     <TextBlock Text="{Binding MicDeviceText}" Style="{StaticResource Caption}" Margin="0,4,0,0"
                                                Visibility="{Binding MicDeviceText, Converter={StaticResource NullToVis}}" />
                                     <Border Style="{StaticResource Meter}" Margin="0,10,0,0">
@@ -307,15 +335,18 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="Speaker224" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="Speaker224" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_sys}" Style="{StaticResource Body}" FontWeight="SemiBold" />
                                     <TextBlock Text="{l:T x_sys_sub}" Style="{StaticResource Caption}" Margin="0,1,0,8" TextWrapping="Wrap" />
                                     <ComboBox ItemsSource="{Binding SpeakerDevices}" SelectedItem="{Binding SelectedSpeakerDevice}"
-                                              DisplayMemberPath="Name"
-                                              IsEnabled="{Binding CanEditSources}" AutomationProperties.Name="{l:T x_sys_device}"
-                                              ToolTip="{l:T x_sys_tip}" />
+                                              ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name"
+                                              Visibility="{Binding CanEditSources, Converter={StaticResource BoolToVis}}"
+                                              AutomationProperties.Name="{l:T x_sys_device}" ToolTip="{l:T x_sys_tip}" />
+                                    <TextBlock Text="{Binding SelectedSpeakerDevice.Name}" Style="{StaticResource Body}" TextWrapping="NoWrap"
+                                               TextTrimming="CharacterEllipsis" ToolTip="{l:T x_device_locked}"
+                                               Visibility="{Binding CanEditSources, Converter={StaticResource InvBoolToVis}}" />
                                     <TextBlock Text="{Binding SpeakerDeviceText}" Style="{StaticResource Caption}" Margin="0,4,0,0"
                                                Visibility="{Binding SpeakerDeviceText, Converter={StaticResource NullToVis}}" />
                                     <Border Style="{StaticResource Meter}" Margin="0,10,0,0">
@@ -332,19 +363,39 @@
                                                  AutomationProperties.Name="{l:T x_record_sys}" />
                             </Grid>
                             <Separator Margin="0" Opacity="0.6" />
-                            <!-- language: changeable while recording, applies from the next piece of speech -->
+                            <!-- language: changeable while recording, applies from the next piece of speech. The title and its
+                                 Change / Done button share the first line; the chips and the list below use the whole row width,
+                                 so a long language name or the search box is never squeezed beside the button -->
                             <Grid Style="{StaticResource ChoiceRow}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="LocalLanguage24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <ui:SymbolIcon Symbol="LocalLanguage24" FontSize="20" VerticalAlignment="Center" Margin="0,0,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                                <StackPanel Grid.Column="1">
-                                    <TextBlock Text="{l:T x_spoken}" Style="{StaticResource Body}" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1" Text="{l:T x_spoken}" Style="{StaticResource Body}" FontWeight="SemiBold"
+                                           VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <!-- the control on the right, like every row: Change opens the list, Done closes it -->
+                                <StackPanel Grid.Column="2" Margin="12,0,0,0" VerticalAlignment="Center">
+                                    <ui:Button x:Name="LanguageChangeButton" Content="{l:T x_lang_change}" Icon="{ui:SymbolIcon Edit20}"
+                                               Padding="10,4" Command="{Binding ToggleLanguagePickerCommand}"
+                                               ToolTip="{l:T x_lang_change_name}" AutomationProperties.Name="{l:T x_lang_change_name}"
+                                               Visibility="{Binding LanguagePickerOpen, Converter={StaticResource InvBoolToVis}}" />
+                                    <ui:Button Content="{l:T x_lang_done}" Icon="{ui:SymbolIcon Checkmark20}"
+                                               Padding="10,4" Command="{Binding ToggleLanguagePickerCommand}"
+                                               ToolTip="{l:T x_lang_done_name}" AutomationProperties.Name="{l:T x_lang_done_name}"
+                                               Visibility="{Binding LanguagePickerOpen, Converter={StaticResource BoolToVis}}" />
+                                </StackPanel>
+                                <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2">
                                     <!-- searchable multi-select (playbook Z-13): checked languages as removable chips with one Clear all;
                                          none = Auto, one = fixed, two or more = mixed set -->
-                                    <ItemsControl Margin="0,8,0,0" ItemsSource="{Binding CheckedLanguages}">
+                                    <ItemsControl Margin="0,8,0,0" ItemsSource="{Binding CheckedLanguages}"
+                                                  Visibility="{Binding NoLanguageChecked, Converter={StaticResource InvBoolToVis}}">
                                         <ItemsControl.ItemsPanel>
                                             <ItemsPanelTemplate>
                                                 <WrapPanel />
@@ -352,49 +403,64 @@
                                         </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
-                                                <Border Margin="0,0,6,6" Padding="10,2,2,2" CornerRadius="12" BorderThickness="1"
+                                                <!-- a chip: the name ends in an ellipsis when the row is narrower than it (RB-5), the X always shows -->
+                                                <Border Margin="0,0,8,8" Padding="12,2,2,2" CornerRadius="14" BorderThickness="1"
                                                         Background="{DynamicResource ControlFillColorSecondaryBrush}"
                                                         BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
-                                                    <StackPanel Orientation="Horizontal">
-                                                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
-                                                        <ui:Button Margin="4,0,0,0" Padding="6,4" Appearance="Transparent" MinWidth="0"
+                                                    <DockPanel LastChildFill="True">
+                                                        <ui:Button DockPanel.Dock="Right" Margin="4,0,0,0" Padding="6,4" Appearance="Transparent" MinWidth="0"
                                                                    Command="{Binding DataContext.RemoveLanguageCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                    CommandParameter="{Binding}" ToolTip="{l:T x_lang_remove}"
                                                                    AutomationProperties.Name="{l:T x_lang_remove}">
                                                             <ui:SymbolIcon Symbol="Dismiss16" />
                                                         </ui:Button>
-                                                    </StackPanel>
+                                                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                                   ToolTip="{Binding Label}" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                                    </DockPanel>
                                                 </Border>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
-                                    <!-- empty state (playbook F-1): what none checked means -->
-                                    <TextBlock Text="{l:T x_lang_none}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"
-                                               Visibility="{Binding NoLanguageChecked, Converter={StaticResource BoolToVis}}" />
-                                    <ui:HyperlinkButton Padding="0" Margin="0,0,0,4" Content="{l:T x_lang_clear}" Command="{Binding ClearLanguagesCommand}"
+                                    <TextBlock Text="{Binding LanguagePickedText}" Style="{StaticResource Caption}" Margin="0,2,0,0" TextWrapping="Wrap"
+                                               Visibility="{Binding LanguagePickedText, Converter={StaticResource NullToVis}}" />
+                                    <ui:HyperlinkButton Padding="0" Margin="0,4,0,0" Content="{l:T x_lang_clear}" Command="{Binding ClearLanguagesCommand}"
                                                         Visibility="{Binding NoLanguageChecked, Converter={StaticResource InvBoolToVis}}" />
-                                    <ui:TextBox Margin="0,4,0,0" Text="{Binding LanguageSearch, UpdateSourceTrigger=PropertyChanged}"
-                                                PlaceholderText="{l:T x_lang_search_ph}" AutomationProperties.Name="{l:T x_spoken}"
-                                                ToolTip="{l:T x_spoken_tip}" />
-                                    <Border Margin="0,6,0,0" BorderThickness="1" CornerRadius="6"
-                                            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
-                                        <ScrollViewer MaxHeight="180" VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl Margin="8,4" ItemsSource="{Binding LanguageChecksView}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" MinHeight="32" />
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </ScrollViewer>
-                                    </Border>
-                                    <TextBlock Text="{l:T x_lang_no_match}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
-                                               Visibility="{Binding NoLanguageMatches, Converter={StaticResource BoolToVis}}" />
-                                    <TextBlock Text="{l:T x_lang_hint}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
-                                    <TextBlock Text="{Binding LanguagePickedText}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                    <!-- the picker opens in place (progressive disclosure: most recordings keep the same languages) -->
+                                    <StackPanel x:Name="LanguagePicker" Style="{StaticResource Reveal}" Margin="0,8,0,0"
+                                                Visibility="{Binding LanguagePickerOpen, Converter={StaticResource BoolToVis}}">
+                                        <ui:TextBox Text="{Binding LanguageSearch, UpdateSourceTrigger=PropertyChanged}"
+                                                    PlaceholderText="{l:T x_lang_search_ph}" AutomationProperties.Name="{l:T x_spoken}"
+                                                    ToolTip="{l:T x_spoken_tip}" />
+                                        <Border Margin="0,8,0,0" BorderThickness="1" CornerRadius="4"
+                                                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                                            <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto">
+                                                <ItemsControl Margin="8,4" ItemsSource="{Binding LanguageChecksView}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <CheckBox IsChecked="{Binding IsChecked}" MinHeight="32">
+                                                                <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
+                                                            </CheckBox>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                        </Border>
+                                        <TextBlock Text="{l:T x_lang_no_match}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                                   Visibility="{Binding NoLanguageMatches, Converter={StaticResource BoolToVis}}" />
+                                        <TextBlock Text="{l:T x_lang_hint}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                        <!-- empty state (playbook F-1): what none checked means; the line above the list already says what Auto does now -->
+                                        <TextBlock Text="{l:T x_lang_none}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"
+                                                   Visibility="{Binding NoLanguageChecked, Converter={StaticResource BoolToVis}}" />
+                                    </StackPanel>
                                 </StackPanel>
                             </Grid>
-                            <Separator Margin="0" Opacity="0.6" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- the second section: the text made from the sound (transcript, live text, coach, translation) -->
+                    <TextBlock Text="{l:T x_sec_text}" Style="{StaticResource SectionHeader}" Margin="2,20,0,8" />
+                    <Border Style="{StaticResource Panel}">
+                        <StackPanel>
                             <!-- transcript after Stop -->
                             <Grid Style="{StaticResource ChoiceRow}">
                                 <Grid.ColumnDefinitions>
@@ -402,7 +468,7 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="DocumentText24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="DocumentText24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_transcript_after}" Style="{StaticResource Body}" FontWeight="SemiBold" />
@@ -420,7 +486,7 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="ClosedCaption24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="ClosedCaption24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_live_while}" Style="{StaticResource Body}" FontWeight="SemiBold" />
@@ -439,7 +505,7 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="Lightbulb24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="Lightbulb24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_coach}" Style="{StaticResource Body}" FontWeight="SemiBold" />
@@ -457,7 +523,7 @@
                                                  IsChecked="{Binding CoachEnabled}" AutomationProperties.Name="{l:T x_coach}" />
                             </Grid>
                             <!-- the meeting setup, inline (no extra window); changes apply from the coach's next look -->
-                            <Border x:Name="CoachSetupPanel" Margin="16,0,12,12" Padding="14,10" CornerRadius="6"
+                            <Border x:Name="CoachSetupPanel" Style="{StaticResource Reveal}" Margin="16,0,12,12" Padding="16,12" CornerRadius="4"
                                     Background="{DynamicResource ControlFillColorSecondaryBrush}"
                                     Visibility="{Binding CoachSetupOpen, Converter={StaticResource BoolToVis}}">
                                 <StackPanel>
@@ -478,10 +544,13 @@
                                                 AutomationProperties.Name="{l:T x_brief_name}" />
                                     <TextBlock Text="{l:T x_coach_writes}" Style="{StaticResource Body}" Margin="0,12,0,0" />
                                     <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachLanguageOptions}" SelectedItem="{Binding CoachLanguage}"
-                                              DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_coach_lang_name}" />
+                                              ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_coach_lang_name}" />
                                     <TextBlock Text="{l:T x_coach_writes_sub}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
                                     <!-- progressive disclosure: goal, brief and note language stay in view, the rest folds (labels outside fields, playbook F-4) -->
-                                    <Expander Margin="0,12,0,0" Header="{l:T x_more_setup}" IsExpanded="False">
+                                    <Expander Margin="0,12,0,0" IsExpanded="False">
+                                        <Expander.Header>
+                                            <TextBlock Text="{l:T x_more_setup}" TextWrapping="Wrap" />
+                                        </Expander.Header>
                                         <StackPanel Margin="0,8,0,0">
                                             <TextBlock Text="{l:T x_role}" Style="{StaticResource Body}" />
                                             <ui:TextBox Margin="0,4,0,0" Text="{Binding CoachRole, UpdateSourceTrigger=LostFocus}"
@@ -489,7 +558,7 @@
                                                         AutomationProperties.Name="{l:T x_role}" />
                                             <TextBlock Text="{l:T x_style}" Style="{StaticResource Body}" Margin="0,12,0,0" />
                                             <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachStyleOptions}" SelectedItem="{Binding CoachStyle}"
-                                                      DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_style_name}" />
+                                                      ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_style_name}" />
                                             <ui:TextBox Margin="0,8,0,0" Text="{Binding CoachInstructions, UpdateSourceTrigger=LostFocus}"
                                                         PlaceholderText="{l:T x_instr_ph}"
                                                         AutomationProperties.Name="{l:T x_instr_name}" />
@@ -500,7 +569,7 @@
                                     <TextBlock Text="{l:T x_ai}" Style="{StaticResource Body}" />
                                     <TextBlock Text="{l:T x_ai_sub}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                                     <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachProviderOptions}" SelectedItem="{Binding CoachProvider}"
-                                              DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_ai_name}" />
+                                              ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_ai_name}" />
                                     <TextBlock Text="{Binding CoachToolStatus}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
                                                Visibility="{Binding CoachToolStatus, Converter={StaticResource NullToVis}}" />
                                     <!-- the model: the tool's own default when empty, or any name typed -->
@@ -552,13 +621,13 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <ui:SymbolIcon Symbol="Translate24" FontSize="22" VerticalAlignment="Top" Margin="0,2,14,0"
+                                <ui:SymbolIcon Symbol="Translate24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{l:T x_translate}" Style="{StaticResource Body}" FontWeight="SemiBold" />
                                     <TextBlock Text="{l:T x_translate_sub}" Style="{StaticResource Caption}" Margin="0,1,0,0" TextWrapping="Wrap" />
                                     <ComboBox Margin="0,8,0,0" ItemsSource="{Binding TranslateOptions}" SelectedItem="{Binding SelectedTranslate}"
-                                              DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_translate}"
+                                              ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_translate}"
                                               ToolTip="{l:T x_translate_tip}" />
                                     <TextBlock Text="{Binding TranslateStatus}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"
                                                Visibility="{Binding TranslateStatus, Converter={StaticResource NullToVis}}" />
@@ -569,7 +638,7 @@
                                         <TextBlock Text="{l:T x_translate_pick_ai}" Style="{StaticResource Caption}" TextWrapping="Wrap"
                                                    Foreground="{DynamicResource SystemFillColorCautionBrush}" />
                                         <ComboBox Margin="0,4,0,0" ItemsSource="{Binding CoachProviderOptions}" SelectedItem="{Binding CoachProvider}"
-                                                  DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_ai_name}" />
+                                                  ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_ai_name}" />
                                         <TextBlock Text="{Binding CoachToolStatus}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
                                         <ui:HyperlinkButton Padding="0" Margin="0,2,0,0" Content="{l:T x_more_ai}"
                                                             Command="{Binding ToggleCoachSetupCommand}" />
@@ -679,12 +748,12 @@
                             <TextBlock Text="{l:T x_ui_language}" Style="{StaticResource Body}" />
                             <TextBlock Text="{l:T x_ui_language_sub}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                             <ComboBox Margin="0,8,0,0" ItemsSource="{Binding UiLanguageOptions}" SelectedItem="{Binding SelectedUiLanguage}"
-                                      DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_ui_language}" />
+                                      ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_ui_language}" />
                             <Separator Margin="0,14" Opacity="0.6" />
                             <TextBlock Text="{l:T x_default_translate}" Style="{StaticResource Body}" />
                             <TextBlock Text="{l:T x_default_translate_sub}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                             <ComboBox Margin="0,8,0,0" ItemsSource="{Binding TranslateOptions}" SelectedItem="{Binding DefaultTranslate}"
-                                      DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_default_translate}" />
+                                      ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_default_translate}" />
                         </StackPanel>
                     </Border>
 
@@ -870,8 +939,12 @@
                     </Grid.RowDefinitions>
                     <StackPanel Grid.Row="0" Margin="16,12,10,8">
                         <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <!-- two tabs: what is said, and what the coach makes of it -->
+                                <!-- two tabs: what is said, and what the coach makes of it; the picked one is filled with the accent -->
                                 <ui:Button x:Name="LiveTabButton" Content="{l:T x_live_text}" Padding="10,4" FontWeight="SemiBold"
                                            Command="{Binding ShowLiveTextCommand}" AutomationProperties.Name="{l:T x_show_live}">
                                     <ui:Button.Style>
@@ -898,16 +971,8 @@
                                         </Style>
                                     </ui:Button.Style>
                                 </ui:Button>
-                                <Border Margin="10,0,0,0" Padding="8,2" CornerRadius="10" VerticalAlignment="Center"
-                                        Background="{DynamicResource ControlFillColorSecondaryBrush}">
-                                    <StackPanel Orientation="Horizontal">
-                                        <Ellipse Width="6" Height="6" Margin="0,0,6,0" VerticalAlignment="Center" Fill="{StaticResource RecBrush}"
-                                                 Visibility="{Binding IsRecording, Converter={StaticResource BoolToVis}}" />
-                                        <TextBlock x:Name="LagText" Text="{Binding LiveLag}" Style="{StaticResource Caption}" />
-                                    </StackPanel>
-                                </Border>
                             </StackPanel>
-                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <StackPanel Grid.Column="1" Margin="8,0,0,0" Orientation="Horizontal" HorizontalAlignment="Right">
                                 <ui:Button Appearance="Transparent" Padding="6" Icon="{ui:SymbolIcon Copy24}"
                                            ToolTip="{l:T x_copy_live}" AutomationProperties.Name="{l:T x_copy_live}"
                                            Command="{Binding CopyLiveCommand}" />
@@ -916,17 +981,32 @@
                                            Command="{Binding OpenLiveCommand}" />
                             </StackPanel>
                         </Grid>
+                        <!-- what live text is doing (recording, lag, stopped) with its on/off switch: its own line, never under the buttons -->
                         <Grid Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <ComboBox ItemsSource="{Binding Languages}" SelectedItem="{Binding SelectedLanguage}"
-                                      DisplayMemberPath="Name" AutomationProperties.Name="{l:T x_live_lang_name}"
-                                      ToolTip="{l:T x_applies_next}" />
-                            <ui:ToggleSwitch Grid.Column="1" Margin="10,0,0,0" IsChecked="{Binding LiveEnabled}" Content="{l:T x_on}"
+                            <Border Padding="8,2" CornerRadius="10" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                    Background="{DynamicResource ControlFillColorSecondaryBrush}">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Ellipse Width="6" Height="6" Margin="0,0,6,0" VerticalAlignment="Center" Fill="{StaticResource RecBrush}"
+                                             Visibility="{Binding IsRecording, Converter={StaticResource BoolToVis}}" />
+                                    <TextBlock x:Name="LagText" Grid.Column="1" Text="{Binding LiveLag}" Style="{StaticResource Caption}"
+                                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding LiveLag}" />
+                                </Grid>
+                            </Border>
+                            <ui:ToggleSwitch Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center" IsChecked="{Binding LiveEnabled}" Content="{l:T x_on}" MinWidth="0"
                                              ToolTip="{l:T x_live_onoff}" AutomationProperties.Name="{l:T x_live_while}" />
                         </Grid>
+                        <!-- the spoken language, full width so its value reads whole -->
+                        <ComboBox Margin="0,8,0,0" ItemsSource="{Binding Languages}" SelectedItem="{Binding SelectedLanguage}"
+                                  ItemTemplate="{StaticResource NameTrim}" TextSearch.TextPath="Name" AutomationProperties.Name="{l:T x_live_lang_name}"
+                                  ToolTip="{l:T x_applies_next}" />
                         <TextBlock Text="{Binding LanguagePickedText}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
                         <TextBlock Text="{Binding LiveStatus}" Style="{StaticResource Caption}" Margin="0,2,0,0" TextWrapping="Wrap"
                                    Visibility="{Binding ShowCoachTab, Converter={StaticResource InvBoolToVis}}" />
@@ -936,7 +1016,7 @@
                         <StackPanel Visibility="{Binding ShowCoachTab, Converter={StaticResource BoolToVis}}">
                             <Grid Margin="0,6,0,0">
                                 <TextBlock Text="{Binding CoachSummary}" Style="{StaticResource Caption}" Margin="0,0,64,0" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding CoachEnabled}" Content="{l:T x_on}"
+                                <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding CoachEnabled}" Content="{l:T x_on}" MinWidth="0"
                                                  ToolTip="{l:T x_coach_onoff}" AutomationProperties.Name="{l:T x_coach}" />
                             </Grid>
                             <TextBlock Text="{Binding CoachStatus}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" />
@@ -952,12 +1032,12 @@
                                   Padding="16,4,12,10" Focusable="False"
                                   Visibility="{Binding ShowCoachTab, Converter={StaticResource BoolToVis}}">
                         <StackPanel>
-                            <Border Padding="12,8" CornerRadius="6" Margin="0,0,0,10"
+                            <Border Padding="12,10" CornerRadius="4" Margin="0,0,0,12"
                                     Background="{DynamicResource ControlFillColorSecondaryBrush}"
-                                    BorderBrush="{DynamicResource SystemAccentColorPrimaryBrush}" BorderThickness="2,0,0,0"
+                                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1"
                                     Visibility="{Binding LatestCue, Converter={StaticResource NullToVis}}">
                                 <StackPanel>
-                                    <TextBlock Text="{l:T x_say_now}" Style="{StaticResource Caption}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{l:T x_say_now}" Style="{StaticResource Body}" FontWeight="SemiBold" />
                                     <TextBlock Text="{Binding LatestCue}" FontSize="14" TextWrapping="Wrap" Margin="0,2,0,0"
                                                Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                 </StackPanel>
