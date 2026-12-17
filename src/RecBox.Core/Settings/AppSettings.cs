@@ -20,8 +20,21 @@ public sealed class AppSettings
     public string? MicDeviceId { get; set; }
     public string? SpeakerDeviceId { get; set; }
 
-    /// <summary>Also write 16 kHz mono copies (small, what speech models expect).</summary>
+    /// <summary>Legacy (1.3.7 and before: write the 16 kHz copies, true in every saved settings file). Read by nothing;
+    /// <see cref="KeepSpeechCopies"/> replaces it.</summary>
     public bool SaveSpeechCopy { get; set; } = true;
+
+    /// <summary>
+    /// Keep the 16 kHz mono copies (mic_16k, speaker_16k, mixed_16k) in the recording folder. Off (default): mic_16k
+    /// and speaker_16k are written only as the transcript's input and removed once the transcript is done.
+    /// </summary>
+    public bool KeepSpeechCopies { get; set; }
+
+    /// <summary>
+    /// The full-quality tracks (mic, speaker, mixed) are mono: Opus 64 kbps at 48 kHz (about 28 MB per hour each) by
+    /// default, or FLAC 16-bit at the capture rate (lossless) when this is on.
+    /// </summary>
+    public bool LosslessTracks { get; set; }
 
     /// <summary>When both sources record, also write one mixed track.</summary>
     public bool SaveMixed { get; set; } = true;

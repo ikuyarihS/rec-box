@@ -187,8 +187,9 @@ public partial class MainViewModel : ObservableObject
         _micEnabled = _settings.MicEnabled;
         _speakerEnabled = _settings.SpeakerEnabled;
         _outputFolder = _settings.OutputFolder;
-        _saveSpeechCopy = _settings.SaveSpeechCopy;
+        _keepSpeechCopies = _settings.KeepSpeechCopies;
         _saveMixed = _settings.SaveMixed;
+        _losslessTracks = _settings.LosslessTracks;
         _boostMic = _settings.BoostMicWhileRecording;
         _cleanSpeechCopies = _settings.CleanSpeechCopies;
         _transcribeEnabled = _settings.TranscribeEnabled;
@@ -403,8 +404,9 @@ public partial class MainViewModel : ObservableObject
     // ---------- settings ----------
     [ObservableProperty] private bool _settingsOpen;
     [ObservableProperty] private string _outputFolder;
-    [ObservableProperty] private bool _saveSpeechCopy;
+    [ObservableProperty] private bool _keepSpeechCopies;
     [ObservableProperty] private bool _saveMixed;
+    [ObservableProperty] private bool _losslessTracks;
     [ObservableProperty] private bool _boostMic;
     [ObservableProperty] private bool _cleanSpeechCopies;
     [ObservableProperty] private bool _transcribeEnabled;
@@ -480,8 +482,9 @@ public partial class MainViewModel : ObservableObject
         Persist(s => s.SpeakerDeviceId = value?.Id);
     }
     partial void OnOutputFolderChanged(string value) => Persist(s => s.OutputFolder = value);
-    partial void OnSaveSpeechCopyChanged(bool value) => Persist(s => s.SaveSpeechCopy = value);
+    partial void OnKeepSpeechCopiesChanged(bool value) => Persist(s => s.KeepSpeechCopies = value);
     partial void OnSaveMixedChanged(bool value) => Persist(s => s.SaveMixed = value);
+    partial void OnLosslessTracksChanged(bool value) => Persist(s => s.LosslessTracks = value);
     partial void OnBoostMicChanged(bool value) => Persist(s => s.BoostMicWhileRecording = value);
     partial void OnCleanSpeechCopiesChanged(bool value) => Persist(s => s.CleanSpeechCopies = value);
     partial void OnUseGpuChanged(bool value)
@@ -1442,6 +1445,7 @@ public partial class MainViewModel : ObservableObject
             {
                 var m = SessionManifest.Load(dir);
                 if (m is null) continue;
+                SessionFinalizer.RemoveStrayTemp(dir);
                 Recent.Add(ToItem(dir, m));
             }
         }
@@ -1471,6 +1475,7 @@ public partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrEmpty(dir)) return;
         Directory.CreateDirectory(dir);
+        SessionFinalizer.RemoveStrayTemp(dir);
         Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
     }
 
@@ -2340,6 +2345,8 @@ public partial class MainViewModel : ObservableObject
         try
         {
             LivePanelOpen = livePanel;
+            // "settings": the settings page (the render scrolls it to the Files section)
+            SettingsOpen = state == "settings";
             // the usual setup: both sources, the transcript and live text on (whatever the render's settings file says)
             MicEnabled = SpeakerEnabled = TranscribeEnabled = LiveEnabled = true;
             LiveLines.Clear();

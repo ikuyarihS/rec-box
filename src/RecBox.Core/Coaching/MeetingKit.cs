@@ -254,9 +254,13 @@ public static class WavRepair
         return false;
     }
 
-    /// <summary>Every *.wav in a folder (or one file): the names whose header was repaired.</summary>
+    /// <summary>
+    /// Every *.wav in a folder (or one file): the names whose header was repaired. In a folder, the *.opus.tmp /
+    /// *.flac.tmp an encode cut short left are removed too.
+    /// </summary>
     public static IReadOnlyList<string> FixAll(string path)
     {
+        if (Directory.Exists(path)) RecBox.Core.Audio.SessionFinalizer.RemoveStrayTemp(path);
         var files = Directory.Exists(path) ? Directory.GetFiles(path, "*.wav") : new[] { path };
         var fixedList = new List<string>();
         foreach (var f in files)

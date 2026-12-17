@@ -12,6 +12,10 @@
   <ItemGroup>
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <PackageReference Include="NAudio.Core" Version="2.2.1" />
+    <!-- Opus encoder/decoder in managed C# (BSD): the full-quality tracks are saved as .opus (RecBox writes and reads the Ogg pages itself), nothing native to install -->
+    <PackageReference Include="Concentus" Version="2.2.3" />
+    <!-- FLAC reader (managed, MS-PL) for the optional lossless tracks; RecBox writes FLAC itself (FlacWriter) -->
+    <PackageReference Include="BunLabs.NAudio.Flac" Version="2.0.1" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.1" />

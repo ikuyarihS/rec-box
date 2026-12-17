@@ -389,8 +389,10 @@ public sealed class SpeechProcessorTests : IDisposable
     }
 
     // ---------- through the real save ----------
-    private (string Dir, SessionManifest Manifest) Save(string name, AppSettings settings, double micAmp = 0.01, double speakerAmp = 0.5, Action<string>? prepare = null)
+    private (string Dir, SessionManifest Manifest) Save(string name, AppSettings settings, double micAmp = 0.01, double speakerAmp = 0.5, Action<string>? prepare = null, bool keep = true)
     {
+        // these tests read the 16 kHz copies after the save: kept (1.3.8 removes them after the transcript otherwise)
+        settings.KeepSpeechCopies = keep;
         var dir = Path.Combine(_root, name);
         Directory.CreateDirectory(dir);
         prepare?.Invoke(dir);
@@ -405,14 +407,27 @@ public sealed class SpeechProcessorTests : IDisposable
 
     private static string Hash(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
 
+    /// <summary>A WAV's bytes, or an Opus file's decoded samples.</summary>
+    private static string Content(string path)
+    {
+        if (!OpusAudio.IsOpus(path)) return Hash(path);
+        using var r = AudioFiles.Open(path);
+        var all = new List<byte>();
+        var buf = new float[48000];
+        int n;
+        while ((n = r.Read(buf, 0, buf.Length)) > 0) all.AddRange(System.Runtime.InteropServices.MemoryMarshal.AsBytes(buf.AsSpan(0, n)).ToArray());
+        return Convert.ToHexString(SHA256.HashData(all.ToArray()));
+    }
+
     [Fact]
     public void Save_On_CleansMicAndMix_LeavesRawFilesAndSpeakerCopyIdentical()
     {
         var (on, onManifest) = Save("on", new AppSettings { CleanSpeechCopies = true });
         var (off, offManifest) = Save("off", new AppSettings { CleanSpeechCopies = false });
 
-        foreach (var raw in new[] { "mic.wav", "speaker.wav", "mixed.wav", "speaker_16k.wav" })
-            Assert.Equal(Hash(Path.Combine(off, raw)), Hash(Path.Combine(on, raw)));
+        // the full-quality tracks are Opus by default (1.3.8): the Ogg stream serial is random, the decoded sound is equal
+        foreach (var raw in new[] { "mic.opus", "speaker.opus", "mixed.opus", "speaker_16k.wav" })
+            Assert.Equal(Content(Path.Combine(off, raw)), Content(Path.Combine(on, raw)));
         foreach (var cleaned in new[] { "mic_16k.wav", "mixed_16k.wav" })
             Assert.NotEqual(Hash(Path.Combine(off, cleaned)), Hash(Path.Combine(on, cleaned)));
 
@@ -465,7 +480,7 @@ public sealed class SpeechProcessorTests : IDisposable
     [Fact]
     public void Save_NoSpeechCopies_ClaimsNothing()
     {
-        var (dir, m) = Save("nocopies", new AppSettings { SaveSpeechCopy = false });
+        var (dir, m) = Save("nocopies", new AppSettings(), keep: false);
         Assert.Null(m.SpeechProcessing);
         Assert.False(File.Exists(Path.Combine(dir, "mic_16k.wav")));
     }

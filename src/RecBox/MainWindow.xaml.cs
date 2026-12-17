@@ -141,6 +141,20 @@ public partial class MainWindow : FluentWindow
         Core.Log.Info($"window {Width:0}x{Height:0} (work area {workArea.Width:0}x{workArea.Height:0})");
     }
 
+    /// <summary>
+    /// For the screenshots: scrolls the settings page so the Files section (Save recordings to, Keep speech copies, Mixed
+    /// track, Lossless audio files (FLAC), Clean up speech copies) is at the top.
+    /// </summary>
+    public void ScrollToFilesSettings()
+    {
+        try
+        {
+            var y = FilesSettingsHeader.TransformToAncestor(SettingsScroll).Transform(new Point(0, 0)).Y;
+            SettingsScroll.ScrollToVerticalOffset(Math.Max(0, SettingsScroll.VerticalOffset + y - 16));
+        }
+        catch (InvalidOperationException) { }
+    }
+
     /// <summary>For the screenshots: scrolls the main page so the live coach row and its meeting setup are in view.</summary>
     public void ScrollToCoachSetup()
     {

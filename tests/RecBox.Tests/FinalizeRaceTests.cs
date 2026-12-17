@@ -10,7 +10,7 @@ namespace RecBox.Tests;
 
 /// <summary>
 /// The window closed while "Saving": the Stop path and the close path both save the same session.
-/// Exactly one finalize may run; session.json must list both tracks plus mixed.wav and mixed_16k.wav.
+/// Exactly one finalize may run; session.json must list both tracks plus the mixed track and mixed_16k.wav.
 /// </summary>
 public sealed class FinalizeRaceTests : IDisposable
 {
@@ -35,7 +35,7 @@ public sealed class FinalizeRaceTests : IDisposable
             OutputFolder = _root,
             MicEnabled = true,
             SpeakerEnabled = true,
-            SaveSpeechCopy = true,
+            KeepSpeechCopies = true,
             SaveMixed = true,
             TranscribeEnabled = false,
         };
@@ -59,10 +59,11 @@ public sealed class FinalizeRaceTests : IDisposable
         var m = SessionManifest.Load(dir);
         Assert.NotNull(m);
         Assert.Equal(new[] { "mic", "speaker" }, m!.Sources.Select(s => s.Kind).OrderBy(k => k).ToArray());
-        Assert.Equal("mixed.wav", m.MixedFile);
+        // 1.3.8 default: the full-quality tracks are Opus, the 16 kHz copies WAV
+        Assert.Equal("mixed.opus", m.MixedFile);
         Assert.Equal("mixed_16k.wav", m.MixedSpeechFile);
         Assert.Empty(m.Warnings);
-        foreach (var name in new[] { "mic.wav", "mic_16k.wav", "speaker.wav", "speaker_16k.wav", "mixed.wav", "mixed_16k.wav" })
+        foreach (var name in new[] { "mic.opus", "mic_16k.wav", "speaker.opus", "speaker_16k.wav", "mixed.opus", "mixed_16k.wav" })
         {
             Assert.True(File.Exists(Path.Combine(dir, name)), $"{name} missing");
             Assert.Contains(m.Files, f => f.Name == name);

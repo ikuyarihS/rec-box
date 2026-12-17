@@ -471,6 +471,8 @@ public static class TranscriptionService
     {
         runner ??= WorkerRunner.Default;
         hardware ??= HardwareProbe.Measure();
+        // a save cut short while encoding left *.opus.tmp / *.flac.tmp: the folder's own files are complete without them
+        SessionFinalizer.RemoveStrayTemp(dir);
         var setting = string.IsNullOrWhiteSpace(settings.Language) ? Languages.Auto : settings.Language;
         var spec = string.IsNullOrWhiteSpace(language) ? setting : language!;
         var choice = ModelPicker.Plan(settings, hardware, TranscriptionUse.File, language: spec, audioSeconds: AudioSeconds(dir, manifest));
@@ -775,9 +777,17 @@ public static class TranscriptionService
 
         if (info.Status == "done")
         {
+            // the 16 kHz copies were only this transcript's input (Keep speech copies off): they go now, after
+            // session.json stops naming them, so a crash in between never leaves it pointing at a copy that is gone
+            var copies = SessionFinalizer.DetachTemporarySpeechCopies(manifest);
             manifest.Files.RemoveAll(f => f.Name.StartsWith("transcript.", StringComparison.Ordinal));
             manifest.Files.Add(new FileEntry { Name = "transcript.md", Description = "text of both tracks with time and speaker (You / Others)" });
             manifest.Files.Add(new FileEntry { Name = "transcript.srt", Description = "same transcript as subtitles" });
+            // a copy goes only once a session.json that no longer names it is on disk: when that write fails they stay
+            // listed (the session.json on disk still names them, and they are there)
+            if (!TrySave(dir, manifest, info)) SessionFinalizer.ReattachSpeechCopies(manifest, copies);
+            else if (SessionFinalizer.DeleteDetachedSpeechCopies(dir, manifest, copies)) Save(dir, manifest, info);
+            return info;
         }
         return Save(dir, manifest, info);
     }
@@ -799,7 +809,8 @@ public static class TranscriptionService
         {
             if (!Directory.Exists(root)) return list;
             foreach (var d in Directory.EnumerateDirectories(root))
-                if (File.Exists(Path.Combine(d, "session.json")) && SessionManifest.Load(d)?.Transcript is { Status: "interrupted" })
+                if (File.Exists(Path.Combine(d, "session.json")) && !SessionFinalizer.IsBeingSaved(d)
+                    && SessionManifest.Load(d)?.Transcript is { Status: "interrupted" })
                     list.Add(d);
         }
         catch (Exception ex)
@@ -859,13 +870,27 @@ public static class TranscriptionService
 
     private static TranscriptInfo Save(string dir, SessionManifest manifest, TranscriptInfo info)
     {
+        TrySave(dir, manifest, info);
+        return info;
+    }
+
+    /// <summary>False when session.json could not be written: the one on disk is the last one written.</summary>
+    private static bool TrySave(string dir, SessionManifest manifest, TranscriptInfo info)
+    {
         manifest.Transcript = info;
         lock (ManifestWriteGate)
         {
-            try { manifest.Save(dir); }
-            catch (Exception ex) { Log.Error("could not update session.json", ex); }
+            try
+            {
+                manifest.Save(dir);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("could not update session.json", ex);
+                return false;
+            }
         }
-        return info;
     }
 
     /// <summary>Whisper's markers for non-speech and its stock phrases, not words anyone said.</summary>
@@ -918,13 +943,12 @@ public static class TranscriptionService
                 if (!File.Exists(p)) continue;
                 try
                 {
-                    using var r = new NAudio.Wave.WaveFileReader(p);
-                    max = Math.Max(max, r.TotalTime.TotalSeconds);
+                    max = Math.Max(max, Audio.AudioFiles.Seconds(p));
                     break;
                 }
                 catch
                 {
-                    // not a readable WAV: try the next file
+                    // not a readable WAV or Opus file: try the next file
                 }
             }
         // no track readable: the length session.json recorded (0 only when that is missing too)

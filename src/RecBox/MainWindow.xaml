@@ -729,7 +729,7 @@
             </ScrollViewer>
 
             <!-- ================= SETTINGS VIEW: only the rare things ================= -->
-            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto"
+            <ScrollViewer x:Name="SettingsScroll" Grid.Column="0" VerticalScrollBarVisibility="Auto"
                           Visibility="{Binding SettingsOpen, Converter={StaticResource BoolToVis}}">
                 <StackPanel Margin="24,0,24,24">
                     <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
@@ -758,7 +758,7 @@
                     </Border>
 
                     <!-- files -->
-                    <TextBlock Text="{l:T x_files}" Style="{StaticResource SectionHeader}" />
+                    <TextBlock x:Name="FilesSettingsHeader" Text="{l:T x_files}" Style="{StaticResource SectionHeader}" />
                     <Border Style="{StaticResource Panel}" Padding="16,14">
                         <StackPanel>
                             <TextBlock Text="{l:T x_save_to}" Style="{StaticResource Body}" />
@@ -776,7 +776,7 @@
                                     <TextBlock Text="{l:T x_speech_copies}" Style="{StaticResource Body}" />
                                     <TextBlock Text="{l:T x_speech_copies_sub}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
                                 </StackPanel>
-                                <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding SaveSpeechCopy}"
+                                <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding KeepSpeechCopies}"
                                                  AutomationProperties.Name="{l:T x_speech_copies}" />
                             </Grid>
                             <Separator Margin="0,14" Opacity="0.6" />
@@ -787,6 +787,15 @@
                                 </StackPanel>
                                 <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding SaveMixed}"
                                                  AutomationProperties.Name="{l:T x_mixed}" />
+                            </Grid>
+                            <Separator Margin="0,14" Opacity="0.6" />
+                            <Grid>
+                                <StackPanel Margin="0,0,64,0">
+                                    <TextBlock Text="{l:T x_lossless}" Style="{StaticResource Body}" />
+                                    <TextBlock Text="{l:T x_lossless_sub}" Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ui:ToggleSwitch HorizontalAlignment="Right" IsChecked="{Binding LosslessTracks}"
+                                                 AutomationProperties.Name="{l:T x_lossless}" />
                             </Grid>
                             <Separator Margin="0,14" Opacity="0.6" />
                             <Grid>

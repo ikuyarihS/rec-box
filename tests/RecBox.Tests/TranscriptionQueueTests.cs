@@ -66,7 +66,8 @@ public sealed class TranscriptionQueueTests : IDisposable
         Assert.False(overlapped);
         Assert.Equal(new[] { "a:start", "a:end", "b:start", "b:end" }, order);
         Assert.Equal(0, queue.Count);
-        Assert.Equal(2, Directory.GetFiles(_root, "mic.wav", SearchOption.AllDirectories).Length);
+        // 1.3.8: the saved mic track is mic.opus (Opus by default)
+        Assert.Equal(2, Directory.GetFiles(_root, "mic.opus", SearchOption.AllDirectories).Length);
     }
 
     [Fact]

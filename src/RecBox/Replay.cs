@@ -63,6 +63,20 @@ public static class Replay
         }
     }
 
+    /// <summary>
+    /// kind_16k.wav of the replay copy. A 1.3.8 recording whose transcript is done no longer has it (Keep speech copies
+    /// off): it is made from the Opus or FLAC track, as the transcript would.
+    /// </summary>
+    private static string SpeechInput(string dir, SessionManifest manifest, string kind)
+    {
+        var path = Path.Combine(dir, $"{kind}_16k.wav");
+        if (File.Exists(path)) return path;
+        var track = manifest.Sources.FirstOrDefault(s => s.Kind == kind) ?? throw new FileNotFoundException($"no {kind} track", path);
+        Core.Audio.SessionFinalizer.WriteSpeechCopy(Path.Combine(dir, track.File), path);
+        Say($"{kind}_16k.wav made from {track.File}");
+        return path;
+    }
+
     private static HardwareProfile Hardware(string profile)
     {
         var real = HardwareProbe.Measure();
@@ -124,8 +138,8 @@ public static class Replay
             run.Begin(live);
             live.Start();
 
-            using var mic = new WaveFileReader(Path.Combine(dir, "mic_16k.wav"));
-            using var spk = new WaveFileReader(Path.Combine(dir, "speaker_16k.wav"));
+            using var mic = new WaveFileReader(SpeechInput(dir, manifest, "mic"));
+            using var spk = new WaveFileReader(SpeechInput(dir, manifest, "speaker"));
             var block = mic.WaveFormat.AverageBytesPerSecond / 10; // 100 ms, as the capture taps deliver
             var bufMic = new byte[block];
             var bufSpk = new byte[block];

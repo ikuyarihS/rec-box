@@ -1267,16 +1267,15 @@ public static class TrackLevel
     public static bool IsSilent(ReadOnlySpan<float> samples) => samples.Length == 0 || PeakDb(samples) <= SilentPeakDb;
 
     /// <summary>
-    /// True when a WAV file holds no sample above <see cref="SilentPeakDb"/> (read in blocks, stops at the first loud one).
-    /// A missing or unreadable file is not called silent.
+    /// True when a WAV or Opus file holds no sample above <see cref="SilentPeakDb"/> (read in blocks, stops at the first
+    /// loud one). A missing or unreadable file is not called silent.
     /// </summary>
     public static bool FileIsSilent(string path)
     {
         try
         {
             if (!File.Exists(path)) return false;
-            using var r = new NAudio.Wave.WaveFileReader(path);
-            var sp = NAudio.Wave.WaveExtensionMethods.ToSampleProvider(r);
+            using var sp = Audio.AudioFiles.Open(path);
             var buf = new float[65536];
             int n;
             while ((n = sp.Read(buf, 0, buf.Length)) > 0)

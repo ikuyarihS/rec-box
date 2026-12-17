@@ -47,12 +47,12 @@ One folder per recording, named by start time, under `Documents\RecBox` (change 
 
 ```
 2026-11-03_14-05-22/
-  mic.wav            your microphone, raw, full quality (device rate, 16-bit)
-  mic_16k.wav        same, cleaned up, 16 kHz mono: what speech models expect, about 2 MB per minute
-  speaker.wav        system audio, raw, full quality
-  speaker_16k.wav    same, 16 kHz mono
-  mixed.wav          both together, raw, 48 kHz stereo (when both sources are on)
-  mixed_16k.wav      both together, cleaned up, 16 kHz mono
+  mic.opus           your microphone, raw, full quality: 48 kHz mono Opus, about 28 MB per hour (mic.flac when lossless)
+  mic_16k.wav        same, cleaned up, 16 kHz mono WAV: the transcript's input, removed once it is done (unless kept)
+  speaker.opus       system audio, raw, full quality, 48 kHz mono Opus (speaker.flac when lossless)
+  speaker_16k.wav    same, 16 kHz mono WAV, like mic_16k.wav
+  mixed.opus         both together, raw, 48 kHz mono Opus (when both sources are on; mixed.flac when lossless)
+  mixed_16k.wav      both together, cleaned up, 16 kHz mono WAV (only with Keep speech copies)
   session.json       start and end times, length, devices, device switches, what each file is, what was processed
   transcript.md      only with transcription on: "[00:42] You: ..." / "[00:45] Others: ..."
   transcript.srt     same transcript as subtitles
@@ -64,7 +64,37 @@ One folder per recording, named by start time, under `Documents\RecBox` (change 
 
 All tracks start at the same moment and have the same length, so time 00:42 is the same instant in every file.
 Silence is kept as silence (system audio sends nothing while nothing plays; RecBox fills those gaps).
-The 16 kHz copies and the mixed track can be turned off in Settings.
+The mixed track can be turned off in Settings.
+
+**Audio files** (Settings, Files): the full-quality tracks are mono, because voices are mono and stereo only doubled
+the bytes. By default they are Opus at 64 kbps, 48 kHz, which keeps speech as it was recorded (on a real meeting the
+level of every 20 ms of speech stayed within 0.1 dB on average). **Lossless audio files (FLAC)** keeps every sample
+instead (mono FLAC at the capture rate), 3 to 5 times the size of Opus. Media Player on Windows 11 plays `.opus` and
+`.flac` (Windows 10 may need the free Web Media Extensions from the Microsoft Store), and so do VLC and Audacity. The
+encoders are part of RecBox (Concentus for Opus, RecBox's own FLAC writer; files are read back with NAudio.Flac):
+nothing to install.
+
+**Keep speech copies (16 kHz mono)** (Settings, off by default): `mic_16k.wav` and `speaker_16k.wav` are the
+transcript's input. They are made at Stop exactly as in 1.3.7 (byte for byte), so the transcript does not change, and
+removed once the transcript is done (`session.json` then no longer lists them). Turn the setting on to keep them and
+`mixed_16k.wav` for other speech-to-text tools or an LLM. With the transcript off and the setting off, none is written;
+a transcript made later decodes the Opus or FLAC tracks.
+
+Measured on a copy of a 39 min 27 s meeting (2026-12-16, 2366.775 s): its 1.3.7 `mic.wav` and `speaker.wav` encoded
+the way 1.3.8 does at Stop, MB (10^6 bytes) per hour of recording:
+
+| File | 1.3.7 (WAV) | 1.3.8 Opus (default) | 1.3.8 FLAC (lossless) |
+|---|---|---|---|
+| mic | 691.20 (`mic.wav`) | 28.07 (`mic.opus`) | 86.17 (`mic.flac`) |
+| speaker | 691.20 (`speaker.wav`) | 27.77 (`speaker.opus`) | 104.89 (`speaker.flac`) |
+| mixed | 691.20 (`mixed.wav`) | 29.16 (`mixed.opus`) | 131.70 (`mixed.flac`) |
+| mic_16k.wav, speaker_16k.wav | 115.20 each | 115.20 each, until the transcript is done | same |
+| mixed_16k.wav | 115.20 | only with Keep speech copies | same |
+| Total, transcript done | 2419.20 | 85.00 (96 % less) | 322.76 (87 % less) |
+| Total while the transcript runs | 2419.20 | 315.40 | 553.16 |
+
+Saving this 39-minute meeting took 68 s with Opus and 34 s with FLAC, against 35 s in 1.3.7, on the same laptop
+under the same load: the encoding runs at Stop.
 
 **Clean up speech copies** (Settings, on by default) applies to `mic_16k.wav` and `mixed_16k.wav`: an 80 Hz high-pass
 for hum, then one fixed gain that brings the peak to -1 dBFS. The gain is between 0 and +12 dB, so a file is never turned
@@ -470,6 +500,24 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- 1.3.8: Smaller recordings. The full-quality tracks are mono and saved as Opus at 64 kbps, 48 kHz (`mic.opus`,
+  `speaker.opus`, `mixed.opus`) instead of 48 kHz stereo 16-bit WAV: on a 39-minute meeting a recording folder went
+  from 2419 to 85 MB per hour once the transcript is done (96 % less), each full track from 691 to about 28 MB per
+  hour. New setting **Lossless audio files (FLAC)** (off by default): mono FLAC, every sample kept, about 323 MB per
+  hour in all. The 16 kHz speech copies the transcript reads are made byte for byte as before, so the transcript is
+  the same, and are removed once it is done; new setting **Keep speech copies** (off by default, replaces "Speech
+  copies") keeps them and `mixed_16k.wav`. The old "Speech copies" switch does not carry over from 1.3.7: turn on
+  **Keep speech copies** if you want the 16 kHz files. A track that cannot be encoded keeps its WAV and says so in
+  `session.json`; a WAV that something holds open when it should go stays, listed in `session.json` with a warning; a
+  track without a single sample stays a WAV. `session.json` is written before the encoding starts (listing the WAVs)
+  and again after it, and a WAV (or a temporary 16 kHz copy) is removed only once a `session.json` that no longer
+  names it is written: if `session.json` cannot be written then (something holds it open), the file stays, listed. So
+  a crash or forced restart while saving leaves a folder RecBox lists and transcribes (its transcript resumes at the
+  next start); unfinished `.opus.tmp` / `.flac.tmp` files are removed when the folder is opened. Opus and FLAC files
+  decode to exactly as many samples as were recorded (no extra silence at the end) and play cleanly in ffmpeg and
+  libsndfile. The transcript, its resume, the silent-track check and `--replay` read Opus and
+  FLAC tracks when a recording has no 16 kHz copies. `session.json` gives each track's `codec` and says while the
+  speech copies are temporary.
 - 1.3.7: Fix: the divider between the main page and the live text panel could be dragged without end, pushing the panel off the right edge of the window. It now stops where the main page reaches its smallest width.
 - 1.3.6: Redesigned main page, easier to read and shorter to scroll. The record button (a little smaller) now sits
   beside the state (Ready, Recording, Saved), the timer and the hint, instead of above them. The choices are split

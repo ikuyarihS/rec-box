@@ -31,6 +31,9 @@ public sealed class SourceTrack
     public string? SpeechFile { get; set; }
     public int SampleRate { get; set; }
     public int Channels { get; set; }
+    /// <summary>How <see cref="File"/> is stored: "opus 64 kbps" (1.3.8 default), "flac 16-bit" (lossless) or "pcm 16-bit"
+    /// (a WAV kept because encoding failed); null in older sessions (WAV).</summary>
+    public string? Codec { get; set; }
     public double DurationSeconds { get; set; }
     public List<SegmentInfo> Segments { get; set; } = new();
 }
@@ -174,6 +177,11 @@ public sealed class SessionManifest
     public List<SourceTrack> Sources { get; set; } = new();
     public string? MixedFile { get; set; }
     public string? MixedSpeechFile { get; set; }
+    /// <summary>
+    /// True while the 16 kHz copies exist only as the transcript's input (Keep speech copies off): they are removed,
+    /// and this turns false, once the transcript is done.
+    /// </summary>
+    public bool SpeechCopiesTemporary { get; set; }
     public SpeechProcessingInfo? SpeechProcessing { get; set; }
     /// <summary>Every file in the folder and what it holds, for whoever (or whatever LLM) reads it later.</summary>
     public List<FileEntry> Files { get; set; } = new();

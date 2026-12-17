@@ -130,7 +130,7 @@ public static class UiRender
             Wpf.Ui.Appearance.ApplicationAccentColorManager.Apply(Wpf.Ui.Appearance.ApplicationAccentColorManager.GetColorizationColor(), theme);
             await SettleAsync();
             foreach (var lang in Core.Loc.Languages)
-            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("transcribing", false), ("idle", true), ("coach", true), ("languages", false) })
+            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("transcribing", false), ("idle", true), ("coach", true), ("languages", false), ("settings", false) })
             foreach (var narrow in new[] { false, true })
             {
                 Step($"{lang} {theme} {state} panel={panel} narrow={narrow}: view model");
@@ -155,7 +155,8 @@ public static class UiRender
                 var name = $"{lang}-{theme.ToString().ToLowerInvariant()}-{state}{(panel ? "-live-panel" : "")}{(narrow ? "-narrow" : "")}.png";
                 Step($"shoot {name}");
                 // the coach picture shows its row and the meeting setup on the main page (further down the page)
-                shots.Add(await ShootAsync(window, Path.Combine(outDir, name), state == "coach" ? window.ScrollToCoachSetup : null));
+                shots.Add(await ShootAsync(window, Path.Combine(outDir, name),
+                    state == "coach" ? window.ScrollToCoachSetup : state == "settings" ? window.ScrollToFilesSettings : null));
                 if (!HiddenDesktop.IsCurrentThreadOnHiddenDesktop()) NoHandle(window, "after the screenshot");
                 Step("close");
                 window.Close();
