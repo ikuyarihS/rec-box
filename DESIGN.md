@@ -10,6 +10,8 @@ guide apply as written unless a row below says otherwise.
 1. Page actions, top right, same place on every page: Live text (opens the panel), Settings.
 2. Hero: the record button (112 px) with, beside it, the state word (Ready, Recording, Saved), the timer and one hint
    line. The one focal element of the page (SL-1, C-5).
+   Below it, only when there is something to say: errors, notices, and while recording the "live text runs on the
+   processor" panel (caution icon, one sentence, one accent button that fixes it).
 3. Section "Sound": Microphone, System audio, Spoken language. Each row: icon, title, its detail, the control on the
    right (switch or Change button). The spoken language list (search and boxes) is folded behind Change and opens in
    place; the chips and what Auto picked stay in view. In that row the title shares its line with Change / Done; the

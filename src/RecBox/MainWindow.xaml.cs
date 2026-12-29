@@ -57,6 +57,8 @@ public partial class MainWindow : FluentWindow
             if (!FollowSystemTheme) return; // off-screen screenshots pick light or dark themselves
             ApplicationThemeManager.ApplySystemTheme();
             SystemThemeWatcher.Watch(this);
+            // a graphics card turned off after a failure is tested first, in the background; transcripts wait for it
+            _vm.TestCardAtStart();
             // a transcript stopped by closing RecBox goes on from its checkpoint
             try { _vm.ResumeInterruptedTranscripts(); } catch (Exception ex) { Core.Log.Warn($"interrupted transcripts not resumed: {ex.Message}"); }
         };

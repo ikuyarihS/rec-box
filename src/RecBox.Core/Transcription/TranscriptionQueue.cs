@@ -47,6 +47,7 @@ public sealed class TranscriptionQueue
                 return Task.CompletedTask;
             }
             _pending.Add(dir);
+            TranscriptionService.Queued(dir);
             previous = _tail;
             _tail = done.Task;
         }

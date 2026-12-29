@@ -460,6 +460,14 @@ public sealed class FallbackLiveWorker : ILiveWorker
         {
             throw;
         }
+        catch (LiveWorkerCrashedException ex) when (WorkerStop.Interrupted(ex.ExitCode))
+        {
+            // ended from outside: faster-whisper did not fail, the transcriber starts it again
+            try { fw?.Dispose(); } catch { }
+            _inner = null;
+            _onFasterWhisper = false;
+            throw;
+        }
         catch (Exception ex)
         {
             _engines.Failed($"did not start ({ex.Message})", off: true);
@@ -484,7 +492,7 @@ public sealed class FallbackLiveWorker : ILiveWorker
             {
                 reply = await inner.TranscribeAsync(request, timeout, ct);
             }
-            catch (LiveWorkerCrashedException ex) when (onFw)
+            catch (LiveWorkerCrashedException ex) when (onFw && !WorkerStop.Interrupted(ex.ExitCode))
             {
                 _engines.Failed($"crashed ({ex.Message})", off: false);
                 throw;

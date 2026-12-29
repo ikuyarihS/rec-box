@@ -130,7 +130,7 @@ public static class UiRender
             Wpf.Ui.Appearance.ApplicationAccentColorManager.Apply(Wpf.Ui.Appearance.ApplicationAccentColorManager.GetColorizationColor(), theme);
             await SettleAsync();
             foreach (var lang in Core.Loc.Languages)
-            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("transcribing", false), ("idle", true), ("coach", true), ("languages", false), ("settings", false) })
+            foreach (var (state, panel) in new[] { ("idle", false), ("recording", true), ("card-off", false), ("transcribing", false), ("idle", true), ("coach", true), ("languages", false), ("settings", false) })
             foreach (var narrow in new[] { false, true })
             {
                 Step($"{lang} {theme} {state} panel={panel} narrow={narrow}: view model");

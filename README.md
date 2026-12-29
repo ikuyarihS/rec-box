@@ -151,8 +151,11 @@ cores and AVX2. It picks for the full transcript and for live text separately, a
   than the processor, so they are never used. No Vulkan driver means the processor.
 - Tiny and Base are never picked for Vietnamese or Auto language: they turned a Vietnamese meeting into noise.
 - A graphics card attempt that fails, or that turns out slower than the processor with the same model, turns
-  "Use the graphics card" off in Settings with the reason. To compare, the transcript after the first one on the
-  card runs once on the processor; after that the faster of the two is kept.
+  "Use the graphics card" off in Settings with the reason and the time, until the card passes a short test at the next
+  start (see below). To compare, the transcript after the first one on the card runs once on the processor; after that
+  the faster of the two is kept (a card that was slower has to beat the processor in that test).
+- While you record with live text on the processor although a graphics card that fits is turned off, the main page says
+  so. **Use the graphics card** there turns it on and moves live text to it; no speech is lost.
 - Auto never uses a larger model than it picked for the PC. If its pick is not downloaded, a smaller downloaded
   model fills in down to Small (Settings says which); otherwise the pick is downloaded.
 - The transcript after Stop runs below normal priority with one physical core left free, so the recording never
@@ -249,8 +252,13 @@ example `the processor lacks an instruction the speech engine needs (AVX/AVX2) (
 - RecBox checks the processor first: with AVX, AVX2 and FMA it tries Vulkan (graphics card), then the normal CPU
   build; without them it uses only the no-AVX CPU build.
 - If the graphics card attempt fails or crashes, RecBox retries once on the processor and turns "Use the graphics
-  card" off in Settings (with the reason), so the next transcripts go straight to the processor. Turn it back on
-  to try again.
+  card" off in Settings (with the reason and the time), so the next transcripts go straight to the processor. At the
+  next start the card decodes a 6 s clip in the background and is used again when that works. After 3 real failures
+  within 14 days RecBox stays on the processor. Turn the switch on to try again at once; a switch you turned off
+  yourself is never changed.
+- A worker that Windows ends (restart, shutdown, sign-out; exit code `0x40010004`) or that ends while RecBox closes is
+  no failure: the graphics card stays on, nothing is retried on the processor, and the transcript is `interrupted` in
+  `session.json` and resumes at the next start from its last finished part.
 - Before loading a model RecBox checks free memory (about twice the model file plus 300 MB) and refuses with a
   clear message instead of crashing.
 - **Transcribe again** (the round arrow on the last recording's card) writes the transcript of that recording once
@@ -488,7 +496,7 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
   about 0.3 s in tests. When a chosen device (not "Default") is lost, RecBox retries it first, and the gap was
   1.8 to 2 s in tests; if it does not come back, RecBox moves to the Windows default about 3 s after the loss.
 - Closing the window while it is saving waits for the save to finish, then closes. A transcript that was still
-  running is marked `interrupted` in `session.json`.
+  running is marked `interrupted` in `session.json` and resumes at the next start.
 - While recording, each source is written to temporary part files whose WAV header is refreshed every 5 s, so a
   crash or power loss leaves playable parts in the folder; the final merge happens when you press Stop or close
   the window.
@@ -500,6 +508,12 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
+- Unreleased: A Windows restart no longer turns the graphics card off. A speech worker that Windows or a closing RecBox
+  ends is "interrupted": no retry on the processor, and the transcript resumes at the next start (also one that 1.3.8
+  marked `failed` for this reason). After a real failure the card is tested with a short clip at the next start and used
+  again when it works; only 3 failures within 14 days keep it off. This also covers a card an older version turned off;
+  a switch you turned off yourself stays off. The main page says when live text runs on the processor while a graphics
+  card that fits is turned off, with one button to turn it on during the recording.
 - 1.3.8: Smaller recordings. The full-quality tracks are mono and saved as Opus at 64 kbps, 48 kHz (`mic.opus`,
   `speaker.opus`, `mixed.opus`) instead of 48 kHz stereo 16-bit WAV: on a 39-minute meeting a recording folder went
   from 2419 to 85 MB per hour once the transcript is done (96 % less), each full track from 691 to about 28 MB per

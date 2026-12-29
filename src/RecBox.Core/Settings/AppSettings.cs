@@ -80,8 +80,15 @@ public sealed class AppSettings
     public string Language { get; set; } = "auto";
     /// <summary>Try the GPU (Vulkan) first, CPU otherwise. Turn off if a graphics driver misbehaves.</summary>
     public bool UseGpu { get; set; } = true;
-    /// <summary>Why RecBox turned UseGpu off by itself (Vulkan failed or crashed), shown in Settings.</summary>
+    /// <summary>
+    /// Why RecBox turned UseGpu off by itself (Vulkan failed or crashed), shown in Settings; the card is tested again at the
+    /// next start (<see cref="Transcription.GpuCard"/>). Null while UseGpu is off: the user turned it off, which stays.
+    /// </summary>
     public string? GpuDisabledReason { get; set; }
+    /// <summary>When RecBox turned UseGpu off (UTC); null in settings of 1.3.8 and before.</summary>
+    public DateTime? GpuDisabledAt { get; set; }
+    /// <summary>When the graphics card really failed lately (UTC): after a few of them RecBox stays on the processor.</summary>
+    public List<DateTime> GpuFailures { get; set; } = new();
 
     public bool CheckUpdatesOnStart { get; set; } = true;
     /// <summary>Overrides the update feed baked in at build time (GitHub repo URL or a folder URL).</summary>
@@ -139,6 +146,7 @@ public sealed class AppSettings
     {
         var c = (AppSettings)MemberwiseClone();
         c.Speeds = new Dictionary<string, double>(Speeds);
+        c.GpuFailures = new List<DateTime>(GpuFailures ?? new List<DateTime>());
         c.Coach = (Coach ?? new Coaching.CoachSettings()).Clone();
         return c;
     }

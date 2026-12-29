@@ -462,7 +462,8 @@ public static class TranscriptionService
     /// Transcribes each track of a saved session in the worker process and writes transcript.md / transcript.srt
     /// next to it. A worker that crashes (native whisper.cpp) only ends that worker: the transcript is "failed"
     /// with its exit code and the reason. A failed GPU (Vulkan) attempt is retried once on the CPU and the
-    /// result says so (GpuFailed), so the caller can remember to stay on the CPU.
+    /// result says so (GpuFailed), so the caller can remember it (GpuCard). A worker ended from outside (Windows restarting,
+    /// RecBox closing) is no failure: no retry, the transcript is "interrupted" and resumes at the next start.
     /// </summary>
     /// <param name="language">The language chosen at Stop (the live screen's picker, or what live text detected); null: Settings.</param>
     public static async Task<TranscriptInfo> TranscribeSessionAsync(string dir, SessionManifest manifest, AppSettings settings,
@@ -475,6 +476,7 @@ public static class TranscriptionService
         SessionFinalizer.RemoveStrayTemp(dir);
         var setting = string.IsNullOrWhiteSpace(settings.Language) ? Languages.Auto : settings.Language;
         var spec = string.IsNullOrWhiteSpace(language) ? setting : language!;
+        if (Unfinished.ContainsKey(Path.GetFullPath(dir))) Unfinished[Path.GetFullPath(dir)] = spec;
         var choice = ModelPicker.Plan(settings, hardware, TranscriptionUse.File, language: spec, audioSeconds: AudioSeconds(dir, manifest));
         var model = choice.Model;
         Log.Info($"session {manifest.Id}: model choice: {choice.Reason} | {hardware.Describe()} | language {spec} (setting {setting})");
@@ -564,7 +566,7 @@ public static class TranscriptionService
             async Task<WorkerOutcome> Run(Func<bool, WorkerRequest> make, IProgress<int>? prog)
             {
                 var o = await runner.RunAsync(make(gpu), prog, ct);
-                if (gpu && !o.Ok && o.ExitCode != WorkerExit.NoMemory)
+                if (gpu && !o.Ok && !o.Interrupted && o.ExitCode != WorkerExit.NoMemory)
                 {
                     Log.Warn($"session {manifest.Id}: GPU attempt failed ({o.Reason}); retrying once on the CPU");
                     info.GpuFailed = true;
@@ -725,11 +727,12 @@ public static class TranscriptionService
 
             if (failed is not null)
             {
-                info.Status = "failed";
+                var interrupted = failed.Interrupted;
+                info.Status = interrupted ? "interrupted" : "failed";
                 info.ExitCode = failed.ExitCode;
                 info.Runtime = failed.Result?.Runtime;
-                info.Error = failed.Reason;
-                Log.Warn($"session {manifest.Id}: transcription failed: {failed.Reason}");
+                info.Error = interrupted ? Loc.T("txe_interrupted") : failed.Reason;
+                Log.Warn($"session {manifest.Id}: transcription {(interrupted ? "interrupted, resumes at the next start" : "failed")}: {failed.Reason}");
             }
             else
             {
@@ -756,8 +759,9 @@ public static class TranscriptionService
         catch (Exception ex)
         {
             Log.Error("transcription failed", ex);
-            info.Status = "failed";
-            info.Error = Loc.F("txe_failed", ex.Message);
+            var ending = WorkerStop.Ending;
+            info.Status = ending ? "interrupted" : "failed";
+            info.Error = ending ? Loc.T("txe_interrupted") : Loc.F("txe_failed", ex.Message);
         }
         finally
         {
@@ -794,13 +798,15 @@ public static class TranscriptionService
 
     /// <summary>
     /// Called when RecBox closes or restarts: a transcript still "pending" in session.json becomes
-    /// "interrupted" with the reason, so the folder never claims a transcript is on its way.
+    /// "interrupted" with the reason, so the folder never claims a transcript is on its way. So does one that was queued and
+    /// has not written its result, whatever an earlier run left there (off, failed, model-missing, done: Transcribe again).
     /// </summary>
     public static bool MarkInterrupted(string dir, string reason) => MarkPending(dir, "interrupted", reason);
 
     /// <summary>
-    /// The recordings under <paramref name="root"/> whose transcript was interrupted (RecBox closed while it ran):
-    /// at start they are queued again and resume from their checkpoint (<see cref="TranscriptCheckpoint"/>).
+    /// The recordings under <paramref name="root"/> whose transcript was interrupted (RecBox closed or Windows ended while it
+    /// ran): at start they are queued again and resume from their checkpoint (<see cref="TranscriptCheckpoint"/>). 1.3.8 and
+    /// before wrote "failed" for a worker that Windows ended: those have its exit code and are resumed too.
     /// </summary>
     public static List<string> InterruptedSessions(string root)
     {
@@ -810,7 +816,7 @@ public static class TranscriptionService
             if (!Directory.Exists(root)) return list;
             foreach (var d in Directory.EnumerateDirectories(root))
                 if (File.Exists(Path.Combine(d, "session.json")) && !SessionFinalizer.IsBeingSaved(d)
-                    && SessionManifest.Load(d)?.Transcript is { Status: "interrupted" })
+                    && SessionManifest.Load(d)?.Transcript is { } t && ResumesAtStart(t))
                     list.Add(d);
         }
         catch (Exception ex)
@@ -823,6 +829,14 @@ public static class TranscriptionService
     /// <summary>A transcript job that threw before it wrote its own status: "pending" becomes "failed".</summary>
     public static bool MarkFailed(string dir, string reason) => MarkPending(dir, "failed", reason);
 
+    /// <summary>Transcripts queued or running in this process, by folder, with the language once known; gone when the result is written.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> Unfinished = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void Queued(string dir) => Unfinished[Path.GetFullPath(dir)] = null;
+
+    private static bool ResumesAtStart(TranscriptInfo t) =>
+        t.Status == "interrupted" || (t.Status == "failed" && WorkerStop.FromOutside(t.ExitCode));
+
     private static bool MarkPending(string dir, string status, string reason)
     {
         // read-check-write under the same lock as the transcript's own save, so a transcript that
@@ -830,7 +844,15 @@ public static class TranscriptionService
         lock (ManifestWriteGate)
         {
             var m = SessionManifest.Load(dir);
-            if (m is null || m.Transcript.Status != "pending") return false;
+            if (m is null) return false;
+            string? language = null;
+            var queued = status == "interrupted" && Unfinished.TryGetValue(Path.GetFullPath(dir), out language);
+            if (m.Transcript.Status != "pending")
+            {
+                if (!queued) return false;
+                if (!ResumesAtStart(m.Transcript)) m.Transcript = new TranscriptInfo(); // an older run's result
+            }
+            m.Transcript.Language = language ?? m.Transcript.Language; // its checkpoint fits only this language
             m.Transcript.Status = status;
             m.Transcript.Error = reason;
             try
@@ -883,6 +905,7 @@ public static class TranscriptionService
             try
             {
                 manifest.Save(dir);
+                Unfinished.TryRemove(Path.GetFullPath(dir), out _);
                 return true;
             }
             catch (Exception ex)

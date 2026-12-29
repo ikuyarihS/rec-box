@@ -56,7 +56,7 @@ public sealed class LanguageInfo
 
 public sealed class TranscriptInfo
 {
-    /// <summary>off, pending, done, failed, model-missing, interrupted (RecBox closed before it finished).</summary>
+    /// <summary>off, pending, done, failed, model-missing, interrupted (RecBox closed or Windows ended before it finished; resumed at the next start).</summary>
     public string Status { get; set; } = "off";
     public string? Model { get; set; }
     public string? Mode { get; set; }

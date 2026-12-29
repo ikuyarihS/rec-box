@@ -38,4 +38,12 @@ public partial class App : Application
         MainWindow = new MainWindow();
         MainWindow.Show();
     }
+
+    /// <summary>Windows restarts, shuts down or signs out: workers that end from now on were interrupted, they did not fail.</summary>
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        Log.Info($"Windows session ending ({e.ReasonSessionEnding})");
+        Core.Transcription.WorkerStop.AppClosing();
+        base.OnSessionEnding(e);
+    }
 }

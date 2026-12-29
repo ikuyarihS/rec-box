@@ -469,6 +469,7 @@ public sealed class ProcessLiveWorker : ILiveWorker
     private Process? _p;
     private int _pid;
     private volatile LiveWorkerCrashedException? _ended;
+    private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>The JSON of a reply line: found after the "@live " marker anywhere in the line, also when junk (a library
     /// print without a newline) is glued in front of it; null when the line holds no reply.</summary>
@@ -562,6 +563,8 @@ public sealed class ProcessLiveWorker : ILiveWorker
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
             _pending.TryRemove(request.Id, out _);
+            // the pipe breaks a moment before the exit code is known, and the code tells a crash from a Windows restart
+            await Task.WhenAny(_exited.Task, Task.Delay(TimeSpan.FromSeconds(4), ct));
             throw _ended ?? new LiveWorkerCrashedException(Loc.F("lte_stopped_why", ex.Message));
         }
         if (_ended is { } gone) tcs.TrySetException(gone);
@@ -583,6 +586,7 @@ public sealed class ProcessLiveWorker : ILiveWorker
     private async Task ReadLoopAsync()
     {
         var p = _p!;
+        string? notReady = null;
         try
         {
             string? line;
@@ -600,7 +604,8 @@ public sealed class ProcessLiveWorker : ILiveWorker
                     }
                     else
                     {
-                        _ready.TrySetException(new LiveWorkerCrashedException(ready?.Error ?? Loc.T("lte_no_model")));
+                        // the worker exits next: its exit code goes with the reason (too little memory is no card failure)
+                        notReady = ready?.Error ?? Loc.T("lte_no_model");
                     }
                 }
                 else if (LivePayload(line) is { } payload)
@@ -630,7 +635,8 @@ public sealed class ProcessLiveWorker : ILiveWorker
         Log.Info($"live worker {_pid} exited{(code is { } x ? $" with {WorkerExit.Hex(x)} ({WorkerExit.Describe(x)})" : "")}");
         var ended = new LiveWorkerCrashedException(why, code);
         _ended = ended;
-        _ready.TrySetException(ended);
+        _exited.TrySetResult();
+        _ready.TrySetException(notReady is null ? ended : new LiveWorkerCrashedException(notReady, code));
         foreach (var t in _pending.Values) t.TrySetException(ended);
     }
 
@@ -1017,6 +1023,7 @@ public sealed class LiveTranscriber
     private volatile bool _failed;
     private bool _gpuReported;
     private bool _gpuEnginesChecked;
+    private ModelChoice? _switch;
     private readonly KitTranscript? _kit;
 
     public LiveTranscriber(LiveTranscriberOptions options)
@@ -1036,7 +1043,7 @@ public sealed class LiveTranscriber
     public event Action<string>? StatusChanged;
     /// <summary>The language was detected, or changed: the new description ("Vietnamese (detected)").</summary>
     public event Action<string>? LanguageChanged;
-    /// <summary>The graphics card failed for live text (raised once); the caller remembers to stay on the processor.</summary>
+    /// <summary>The graphics card failed for live text (raised once per <see cref="SwitchTo"/>); the caller remembers it (GpuCard).</summary>
     public event Action<string>? GpuFailed;
 
     public string Status { get; private set; }
@@ -1071,6 +1078,31 @@ public sealed class LiveTranscriber
         Language.Change(setting);
         Log.Info($"live text language set to {setting}");
         try { LanguageChanged?.Invoke(Language.Describe()); } catch (Exception ex) { Log.Error("live language handler", ex); }
+    }
+
+    /// <summary>
+    /// Another model or device from the next piece on (the graphics card turned back on during the recording): the piece
+    /// being decoded is finished first and the queue is kept, so no speech is lost.
+    /// </summary>
+    public void SwitchTo(ModelChoice choice)
+    {
+        Interlocked.Exchange(ref _switch, choice);
+        _signal.Release();
+    }
+
+    private void ApplySwitch()
+    {
+        if (Interlocked.Exchange(ref _switch, null) is not { } c) return;
+        Log.Info($"live text: switching to {c.Reason}");
+        DisposeWorker();
+        _config = _config with { ModelPath = c.Model.Path, ModelKey = c.Model.Key, Gpu = c.Gpu, Threads = c.Threads };
+        Runtime = null;
+        Device = null;
+        FasterWhisperModel = null;
+        _gpuReported = false;
+        _gpuEnginesChecked = false;
+        _crashes.Clear();
+        SetStatus(Loc.F("live_on", ModelName, DeviceName.Where(null, c.Gpu)));
     }
 
     public long DroppedBuffers => _feeds.Values.Sum(f => f.Dropped);
@@ -1167,6 +1199,7 @@ public sealed class LiveTranscriber
             {
                 // wakes for each chunk, and every half second while mic lines wait for the system audio (echo hold)
                 await _signal.WaitAsync(TimeSpan.FromMilliseconds(500), ct);
+                ApplySwitch();
                 ReleaseHeld(force: false);
                 while (!ct.IsCancellationRequested && !_failed && TakeNext() is { } batch)
                 {
@@ -1272,9 +1305,17 @@ public sealed class LiveTranscriber
     private async Task ProcessAsync(List<SpeechChunk> batch, CancellationToken ct)
     {
         var chunk = CatchUp.Merge(batch);
+        ApplySwitch();
         var worker = await EnsureWorkerAsync(ct);
         if (worker is null)
         {
+            if (WorkerStop.Ending)
+            {
+                if (batch.Count > 1) MergedChunks -= batch.Count - 1;
+                lock (_lock) _pending.InsertRange(0, batch);
+                StopForEnding();
+                return;
+            }
             if (!_failed) Note(chunk.Start, Loc.F("ltn_no_engine", Span(chunk)));
             return;
         }
@@ -1299,7 +1340,10 @@ public sealed class LiveTranscriber
             {
                 // a faster-whisper crash keeps the graphics card: LiveEngines picks the next engine (faster-whisper once
                 // more, then whisper.cpp Vulkan, the stated fallback); only a whisper.cpp crash on the card goes to the processor
-                var fasterWhisperCrashed = worker is FallbackLiveWorker { OnFasterWhisper: true };
+                // ended from outside (Windows restarting, RecBox closing): nothing failed, so the same engine starts again
+                var interrupted = WorkerStop.Interrupted(ex.ExitCode);
+                var fasterWhisperCrashed = !interrupted && worker is FallbackLiveWorker { OnFasterWhisper: true };
+                var keepsCard = interrupted || fasterWhisperCrashed;
                 DisposeWorker();
                 // 1.3.4: the pieces being decoded go back to the queue and the next engine decodes them; only a piece that
                 // already crashed one engine is noted as not transcribed
@@ -1307,11 +1351,11 @@ public sealed class LiveTranscriber
                 // MaxFasterWhisperFailures crashes, so the piece reaches whisper.cpp (the stated fallback) at the latest then
                 // round d NOTE 4: the batch was not decoded; its merge is counted when it is taken again, never twice
                 if (batch.Count > 1) MergedChunks -= batch.Count - 1;
-                var again = fasterWhisperCrashed ? new List<SpeechChunk>() : batch.Where(_crashedOnce.Contains).ToList();
-                var fresh = fasterWhisperCrashed ? batch.ToList() : batch.Where(c => !_crashedOnce.Contains(c)).ToList();
+                var again = keepsCard ? new List<SpeechChunk>() : batch.Where(_crashedOnce.Contains).ToList();
+                var fresh = keepsCard ? batch.ToList() : batch.Where(c => !_crashedOnce.Contains(c)).ToList();
                 if (fresh.Count > 0)
                 {
-                    if (!fasterWhisperCrashed) foreach (var c in fresh) _crashedOnce.Add(c);
+                    if (!keepsCard) foreach (var c in fresh) _crashedOnce.Add(c);
                     lock (_lock) _pending.InsertRange(0, fresh);
                     Log.Warn($"live text: the worker crashed while decoding {Span(chunk)} ({ex.Message}): {fresh.Count} piece(s) put back in the queue for the next engine");
                     _signal.Release();
@@ -1322,7 +1366,12 @@ public sealed class LiveTranscriber
                     var lost = CatchUp.Merge(again);
                     Note(lost.Start, Loc.F("ltn_restart", Span(lost), ex.Message));
                 }
-                if (_config.Gpu && !fasterWhisperCrashed)
+                if (WorkerStop.Ending)
+                {
+                    StopForEnding();
+                    return;
+                }
+                if (_config.Gpu && !keepsCard)
                 {
                     _config = _config with { Gpu = false }; // restart on the processor, like a failed start
                     ReportGpu(Loc.F("gpu_lt_failed", ex.Message));
@@ -1464,7 +1513,7 @@ public sealed class LiveTranscriber
     private async Task<ILiveWorker?> EnsureWorkerAsync(CancellationToken ct)
     {
         if (_worker is { } live) return live;
-        for (var attempt = 0; attempt < 2 && !_failed; attempt++)
+        for (var attempt = 0; attempt < 2 && !_failed && !WorkerStop.Ending; attempt++)
         {
             var cfg = _config;
             var w = _o.WorkerFactory(cfg);
@@ -1508,17 +1557,29 @@ public sealed class LiveTranscriber
             {
                 w.Dispose();
                 Log.Warn($"live text: worker did not start: {ex.Message}");
-                if (cfg.Gpu)
+                if (WorkerStop.Ending) return null;
+                var code = (ex as LiveWorkerCrashedException)?.ExitCode;
+                var outside = WorkerStop.FromOutside(code);
+                // too little memory for the model is no card failure either: the processor needs the same memory
+                if (cfg.Gpu && !outside && code != WorkerExit.NoMemory)
                 {
                     _config = cfg with { Gpu = false };
                     ReportGpu(Loc.F("gpu_lt_start_failed", ex.Message));
                     continue; // once more on the processor
                 }
                 RegisterCrash(ex.Message);
+                if (outside) continue; // once more on the same device
                 return null;
             }
         }
         return null;
+    }
+
+    /// <summary>RecBox or Windows is ending: no engine is started again; the pieces still queued are noted at Stop.</summary>
+    private void StopForEnding()
+    {
+        _failed = true;
+        Log.Info("live text: the speech engine ended because RecBox or Windows is closing; it is not started again");
     }
 
     private void RegisterCrash(string reason, bool counted = true)

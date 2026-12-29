@@ -194,7 +194,6 @@ public partial class MainViewModel : ObservableObject
         _cleanSpeechCopies = _settings.CleanSpeechCopies;
         _transcribeEnabled = _settings.TranscribeEnabled;
         _useGpu = _settings.UseGpu;
-        _gpuNote = _settings.UseGpu ? null : _settings.GpuDisabledReason;
         _checkUpdatesOnStart = _settings.CheckUpdatesOnStart;
         _selectedModel = WhisperModels.Choice(_settings.WhisperModel);
         _liveEnabled = _settings.LiveTranscribeOn;
@@ -221,6 +220,7 @@ public partial class MainViewModel : ObservableObject
         _captureSlides = coach.CaptureSlides;
         _slideWindow = coach.SlideWindow;
         SetIdleTexts();
+        ShowGpuNote();
         Say(nameof(CoachStatus), () => Loc.T("coach_shows_here"));
         UpdateCoachTexts();
         RefreshDevices();
@@ -426,6 +426,8 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _updateDownloading;
     [ObservableProperty] private int _updateProgress;
     [ObservableProperty] private string? _gpuNote;
+    /// <summary>While recording: live text runs on the processor although this graphics card could do it (null: it does not).</summary>
+    [ObservableProperty] private string? _idleCardText;
     [ObservableProperty] private string? _diagnosticsStatus;
     [ObservableProperty] private string? _autoModelText;
     [ObservableProperty] private bool _liveEnabled;
@@ -464,6 +466,7 @@ public partial class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(CanEditSources));
         OnPropertyChanged(nameof(RecordButtonName));
+        UpdateIdleCard();
     }
 
     partial void OnIsBusyChanged(bool value) => OnPropertyChanged(nameof(CanEditSources));
@@ -489,15 +492,109 @@ public partial class MainViewModel : ObservableObject
     partial void OnCleanSpeechCopiesChanged(bool value) => Persist(s => s.CleanSpeechCopies = value);
     partial void OnUseGpuChanged(bool value)
     {
-        if (!_loading) Log.Info($"use graphics card for transcription: {value}");
-        Persist(s =>
-        {
-            s.UseGpu = value;
-            if (value) s.GpuDisabledReason = null;
-        });
-        if (value) GpuNote = null;
+        if (!_loading) Log.Info($"use graphics card for transcription: {value}{(_cardByRecBox ? " (set by RecBox)" : "")}");
+        if (!_cardByRecBox) Persist(s => GpuCard.SetByHand(s, value));
+        ShowGpuNote();
         UpdateModelStatus(); // the Auto pick and its reason depend on the graphics card setting
+        if (_loading) return;
+        if (value) MoveLiveToCard();
+        UpdateEngineText();
+        UpdateIdleCard();
     }
+
+    // ---------- the graphics card: off after a failure, tested at the next start ----------
+    /// <summary>True while RecBox itself moves the switch (a failure, a test that worked): not the user's choice.</summary>
+    private bool _cardByRecBox;
+    private Task? _cardTest;
+
+    /// <summary>Moves the switch for a change GpuCard already wrote to the settings.</summary>
+    private void SetCardByRecBox(bool on)
+    {
+        _cardByRecBox = true;
+        try { UseGpu = on; }
+        finally { _cardByRecBox = false; }
+        ShowGpuNote();
+    }
+
+    private void ShowGpuNote() => Say(nameof(GpuNote), () => GpuCard.Note(_settings, DateTime.UtcNow));
+
+    /// <summary>
+    /// At start: a card RecBox turned off after a failure decodes a short clip in the background and is used again when
+    /// that works. Transcripts queued meanwhile wait for it; a recording never does.
+    /// </summary>
+    public void TestCardAtStart()
+    {
+        if (GpuCard.ShouldTest(_settings, DateTime.UtcNow)) _cardTest = TestCardAsync();
+    }
+
+    private async Task TestCardAsync()
+    {
+        try
+        {
+            var before = (_settings.GpuDisabledReason, _settings.GpuDisabledAt);
+            var settings = _settings.Clone();
+            var test = await Task.Run(() => GpuCard.TestAsync(settings, HardwareProbe.Measure()));
+            if (!GpuCard.TurnedOffByRecBox(_settings) || before != (_settings.GpuDisabledReason, _settings.GpuDisabledAt))
+            {
+                Log.Info("graphics card test: the switch was set by hand meanwhile, that stays");
+                return;
+            }
+            var on = false;
+            Persist(s => on = GpuCard.Apply(s, test, DateTime.UtcNow));
+            SetCardByRecBox(on);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("graphics card test", ex);
+        }
+    }
+
+    /// <summary>The main screen's button: the card is on again, and live text moves to it without losing a word.</summary>
+    [RelayCommand]
+    private void UseIdleCard() => UseGpu = true;
+
+    private void MoveLiveToCard()
+    {
+        if (_session is not { } session || !IsRecording || _liveRun.Current is not { OnGpu: false } live) return;
+        try
+        {
+            var liveSettings = _settings.Clone();
+            liveSettings.WhisperModel = WhisperModels.AutoKey;
+            var choice = ModelPicker.Plan(liveSettings, HardwareProbe.Measure(), TranscriptionUse.Live);
+            if (!choice.Gpu || choice.Refusal is not null || !choice.Model.IsPresent) return;
+            if (!live.Failed)
+            {
+                live.SwitchTo(choice);
+                return;
+            }
+            // live text had stopped after repeated crashes: a new one starts
+            DetachTaps();
+            _liveRun.TurnOff();
+            _liveSession = null;
+            StartLive(session);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("moving live text to the graphics card", ex);
+        }
+    }
+
+    private void UpdateIdleCard()
+    {
+        string? card = null;
+        try
+        {
+            if (IsRecording && LiveEnabled && _liveRun.Current is not { OnGpu: true })
+                card = GpuCard.IdleCard(_settings, HardwareProbe.Measure(), SelectedLanguage.Code);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("idle graphics card check", ex);
+        }
+        if (card is not null && IdleCardText is null) Log.Info($"live text on the processor while {card} is turned off: said on the main screen");
+        Say(nameof(IdleCardText), () => card is null ? null : Loc.F("card_idle", card));
+    }
+
     partial void OnCheckUpdatesOnStartChanged(bool value) => Persist(s => s.CheckUpdatesOnStart = value);
     /// <summary>The picker entry of a language setting; a set not in the fixed list ("vi,ja,ko") gets its own entry.</summary>
     private LanguageOption LanguageOptionFor(string? code)
@@ -688,6 +785,7 @@ public partial class MainViewModel : ObservableObject
             Say(nameof(LiveStatus), () => Loc.T("live_turned_off"));
             Say(nameof(LiveLag), () => Loc.T("lag_off"));
         }
+        UpdateIdleCard();
     }
 
     private void Persist(Action<AppSettings> change)
@@ -960,14 +1058,14 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void TurnOffGpu(string reason)
+    /// <summary>The processor from now on; the card is tested again at the next start (GpuCard), Settings shows why.</summary>
+    /// <param name="failure">False: it works but was slower than the processor.</param>
+    private void TurnOffGpu(string reason, bool failure = true)
     {
         if (!UseGpu) return;
-        // remember: the next transcripts go straight to the processor (Settings shows why; turn it back on there)
-        UseGpu = false;
-        Persist(s => s.GpuDisabledReason = reason);
-        Say(nameof(GpuNote), () => Loc.F("gpu_turned_off", reason));
-        Log.Warn($"graphics card turned off for transcription: {reason}");
+        Persist(s => GpuCard.TurnOff(s, reason, DateTime.UtcNow, failure));
+        SetCardByRecBox(false);
+        Log.Warn($"graphics card turned off for transcription until the next start: {reason}");
     }
 
     /// <summary>
@@ -1114,7 +1212,8 @@ public partial class MainViewModel : ObservableObject
         {
             if (SessionManifest.Load(dir) is not { } m) continue;
             var settings = _settings.Clone();
-            var language = m.Transcript?.Language;
+            // a transcript marked at closing has no language of its own yet: the one of its Stop, or its checkpoint would not fit
+            var language = m.Transcript?.Language ?? m.Language?.Used;
             Log.Info($"transcript of {dir} was interrupted: resuming it");
             _ = _transcripts.Enqueue(dir, () => TranscribeAsync(dir, m, settings, language));
             n++;
@@ -1231,6 +1330,9 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     private async Task TranscribeAsync(string dir, SessionManifest manifest, AppSettings settings, string? language)
     {
+        // the card as it is now, not when this was queued: it may have failed, or passed its test, since
+        if (_cardTest is { IsCompleted: false } cardTest) await cardTest;
+        settings.UseGpu = _settings.UseGpu;
         if (LastSessionDir == dir) Say(nameof(TranscriptText), () => Loc.T("tx_background"));
         using var cts = new CancellationTokenSource();
         _transcriptCts = cts;
@@ -1272,7 +1374,7 @@ public partial class MainViewModel : ObservableObject
             // a graphics card slower than the processor is remembered like one that failed
             var slower = GpuSpeed.Record(_settings, info.Runtime, model, manifest.DurationSeconds * Math.Max(1, manifest.Sources.Count), info.Seconds ?? 0);
             Persist(_ => { });
-            if (slower is not null) TurnOffGpu(slower);
+            if (slower is not null) TurnOffGpu(slower, failure: false);
         }
         if (LastSessionDir == dir)
         {
@@ -1653,7 +1755,8 @@ public partial class MainViewModel : ObservableObject
         }
         if (_session is not null) Say(nameof(Notice), () => Loc.T("upd_saving_first"));
         await PrepareToExitAsync();
-        _updates.RestartToApply();
+        try { _updates.RestartToApply(); }
+        finally { WorkerStop.AppClosing(false); } // only reached when RecBox did not restart
     }
 
     /// <summary>
@@ -1681,6 +1784,8 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public void FinishBeforeExitNow()
     {
+        // before the save: Windows may end RecBox while it still writes
+        MarkTranscriptsInterrupted(null);
         var session = _session;
         if (session is not null)
         {
@@ -1718,6 +1823,7 @@ public partial class MainViewModel : ObservableObject
 
     private void MarkTranscriptsInterrupted(RecordingSession? session)
     {
+        WorkerStop.AppClosing();
         // every session still queued or transcribing, and no queued one starts after this
         var dirs = _transcripts.Close().Prepend(session?.Directory).OfType<string>().Distinct();
         foreach (var dir in dirs)
@@ -2362,6 +2468,7 @@ public partial class MainViewModel : ObservableObject
             ElapsedText = "00:00:00";
             MicLevel = SpeakerLevel = 0;
             ClearCoachView();
+            Say(nameof(IdleCardText), () => null);
             CoachEnabled = state == "coach";
             CoachSetupOpen = state == "coach";
             // "languages": the spoken language list open, with two languages checked (a mixed meeting)
@@ -2409,9 +2516,11 @@ public partial class MainViewModel : ObservableObject
                 });
                 UpdateCoachTexts();
             }
-            if (state is "recording" or "coach")
+            if (state is "recording" or "coach" or "card-off")
             {
                 IsRecording = true;
+                // "card-off": live text on the processor while a graphics card that fits is turned off
+                if (state == "card-off") Say(nameof(IdleCardText), () => Loc.F("card_idle", "NVIDIA GeForce RTX 3060"));
                 Say(nameof(StatusText), () => Loc.T("status_recording"));
                 Say(nameof(HintText), () => Loc.F("src_mic_short", "Microphone Array") + "   " + Loc.F("src_audio_short", "Speakers"));
                 ElapsedText = "00:12:41";

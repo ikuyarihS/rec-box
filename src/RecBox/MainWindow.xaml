@@ -257,6 +257,25 @@
                     <ui:InfoBar Message="{Binding Notice}" Severity="Informational" IsClosable="True" Margin="0,6,0,0"
                                 IsOpen="{Binding Notice, Converter={StaticResource NullToVis}, Mode=OneWay}"
                                 Visibility="{Binding Notice, Converter={StaticResource NullToVis}}" />
+                    <!-- live text on the processor while a graphics card that fits is turned off: said here, one click turns it on -->
+                    <Border x:Name="IdleCardPanel" Style="{StaticResource Panel}" Margin="0,6,0,0" Padding="16,12"
+                            Visibility="{Binding IdleCardText, Converter={StaticResource NullToVis}}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <ui:SymbolIcon Symbol="Warning24" FontSize="20" VerticalAlignment="Top" Margin="0,1,12,0"
+                                           Foreground="{DynamicResource SystemFillColorCautionBrush}" />
+                            <StackPanel Grid.Column="1">
+                                <TextBlock Text="{l:T x_card_idle}" Style="{StaticResource Body}" FontWeight="SemiBold"
+                                           AutomationProperties.LiveSetting="Polite" />
+                                <TextBlock Text="{Binding IdleCardText}" Style="{StaticResource Caption}" Margin="0,2,0,8" />
+                                <ui:Button x:Name="UseIdleCardButton" Appearance="Primary" Content="{l:T x_gpu}"
+                                           Command="{Binding UseIdleCardCommand}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
                 </StackPanel>
 
                 <!-- transcribing: what it does now, and a way out -->

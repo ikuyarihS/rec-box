@@ -40,6 +40,7 @@ public static class WorkerExit
         0xE0434352 => "unhandled .NET error in the worker",
         0xC0000135 => "a native library (DLL) is missing",
         0xC0000142 => "the worker could not start (DLL initialization failed)",
+        _ when WorkerStop.FromOutside(code) => "ended from outside (Windows restarting or signing out)",
         _ => "the speech engine stopped unexpectedly",
     };
 
@@ -61,6 +62,7 @@ public static class WorkerExit
         0xE0434352 => "dotnet",
         0xC0000135 => "dll",
         0xC0000142 => "dllinit",
+        _ when WorkerStop.FromOutside(code) => "outside",
         _ => "unknown",
     });
 }
@@ -410,6 +412,8 @@ public static class Decode
 public sealed record WorkerOutcome(int ExitCode, WorkerResult? Result, string Reason)
 {
     public bool Ok => ExitCode == WorkerExit.Ok && Result?.Ok == true;
+    /// <summary>Ended from outside or while RecBox or Windows closes: no failure of the engine or the graphics card.</summary>
+    public bool Interrupted => !Ok && WorkerStop.Interrupted(ExitCode);
 }
 
 /// <summary>Starts the worker process and waits for it; never throws for a worker that crashed.</summary>
