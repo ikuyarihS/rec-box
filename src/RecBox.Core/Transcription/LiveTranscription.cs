@@ -1146,6 +1146,11 @@ public sealed class LiveTranscriber
         _signal.Release();
     }
 
+    private volatile bool _noGrace;
+
+    /// <summary>A stop already waiting out its grace ends now (Windows shuts down): the lines so far are what is kept.</summary>
+    public void EndGrace() => _noGrace = true;
+
     /// <summary>
     /// Stop: hands on the last chunks, gives the worker up to <paramref name="grace"/> to finish the queue, then
     /// ends it. What was not transcribed in time gets one note (the full transcript after Stop has it).
@@ -1157,7 +1162,7 @@ public sealed class LiveTranscriber
         // the speech detector process belongs to this transcriber: both feeds are done with it
         try { _o.Vad?.Dispose(); } catch (Exception ex) { Log.Warn($"live text: speech detector did not close: {ex.Message}"); }
         _signal.Release();
-        while (sw.Elapsed < grace && !_failed && _loop is { IsCompleted: false })
+        while (sw.Elapsed < grace && !_noGrace && !_failed && _loop is { IsCompleted: false })
         {
             lock (_lock)
                 if (_pending.Count == 0 && _inflight is null) break;
@@ -1674,6 +1679,14 @@ public sealed class LiveRun
 {
     private readonly List<(LiveTranscriber Live, Task<IReadOnlyList<LiveLine>> Lines)> _done = new();
 
+    private List<LiveTranscriber> _ended = new();
+
+    /// <summary>The live text ended last stops waiting for its last pieces.</summary>
+    public void EndGrace()
+    {
+        foreach (var live in _ended) live.EndGrace();
+    }
+
     /// <summary>The transcriber running now; null when live text is off, not started yet or turned off.</summary>
     public LiveTranscriber? Current { get; private set; }
 
@@ -1708,6 +1721,7 @@ public sealed class LiveRun
         }
         if (_done.Count == 0) return null;
         var parts = _done.ToList();
+        _ended = parts.Select(p => p.Live).ToList();
         _done.Clear();
         return Gather(parts);
     }

@@ -87,6 +87,31 @@ public sealed class ShutdownSaveTests : IDisposable
         Assert.Equal(1, SessionManifest.Load(dir)!.Translation?.Calls);
     }
 
+    /// <summary>The live worker is in the middle of a long piece: the lines shown so far are written, without waiting for it.</summary>
+    [Theory]
+    [InlineData(Start.Direct)]
+    [InlineData(Start.ClosingFirst)]
+    public void ABusyLiveWorker_DoesNotCostTheLinesSoFar(Start start)
+    {
+        var dir = Path.Combine(_root, "rec");
+        var took = TimeSpan.Zero;
+        OnUiThread(() =>
+        {
+            var worker = new Busy();
+            var (vm, _) = Recording(dir, "vi", live: true, worker);
+            var live = Get<LiveRun>(vm, "_liveRun").Current!;
+            live.Start();
+            live.Enqueue(new SpeechChunk(LiveSource.Mic, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), new float[4 * 16000]));
+            Assert.True(worker.Started.Wait(10_000));
+            var sw = Stopwatch.StartNew();
+            End(vm, start);
+            took = sw.Elapsed;
+        });
+
+        Assert.Contains("budget line", File.ReadAllText(Path.Combine(dir, "live-transcript.txt")));
+        Assert.InRange(took.TotalSeconds, 0, 3);
+    }
+
     /// <summary>A close in the middle of the save (recording written, live text on the way) still waits for it.</summary>
     [Fact]
     public void ANormalCloseWaitsForTheLiveText()
@@ -112,7 +137,7 @@ public sealed class ShutdownSaveTests : IDisposable
         if (vm.HasWorkToFinish) vm.FinishBeforeExitNow(); // MainWindow.OnClosed, nothing runs on this thread after it
     }
 
-    private (MainViewModel Vm, RecordingSession Session) Recording(string dir, string language, bool live)
+    private (MainViewModel Vm, RecordingSession Session) Recording(string dir, string language, bool live, ILiveWorker? worker = null)
     {
         Directory.CreateDirectory(dir);
         var settings = new AppSettings
@@ -133,7 +158,7 @@ public sealed class ShutdownSaveTests : IDisposable
                 Choice = new ModelChoice(WhisperModels.Get("base"), false, 1, "test"),
                 Language = language,
                 Clock = () => TimeSpan.FromSeconds(10),
-                WorkerFactory = _ => new Idle(),
+                WorkerFactory = _ => worker ?? new Idle(),
                 TempDir = Path.Combine(_root, "live"),
             });
             text.AddNote(TimeSpan.FromSeconds(1), "budget line");
@@ -179,6 +204,22 @@ public sealed class ShutdownSaveTests : IDisposable
         public Task StartAsync(TimeSpan timeout, CancellationToken ct) => Task.CompletedTask;
         public Task<LiveReply> TranscribeAsync(LiveRequest request, TimeSpan timeout, CancellationToken ct) =>
             Task.FromResult(new LiveReply { Id = request.Id, Ok = true });
+        public void Dispose() { }
+    }
+
+    /// <summary>A decode that goes on until the worker is ended, 1.5 s after it is asked to (as a real one is).</summary>
+    private sealed class Busy : ILiveWorker
+    {
+        public ManualResetEventSlim Started { get; } = new();
+        public string? Runtime => "Cpu";
+        public Task StartAsync(TimeSpan timeout, CancellationToken ct) => Task.CompletedTask;
+        public async Task<LiveReply> TranscribeAsync(LiveRequest request, TimeSpan timeout, CancellationToken ct)
+        {
+            Started.Set();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            catch (OperationCanceledException) { await Task.Delay(1500, CancellationToken.None); }
+            throw new OperationCanceledException(ct);
+        }
         public void Dispose() { }
     }
 

@@ -1844,6 +1844,7 @@ public partial class MainViewModel : ObservableObject
             // live text gets no grace here: the recording's save comes first, the live lines so far are written after it
             hand ??= TakeInHand(session, TimeSpan.Zero);
             hand.TakenOver = true;
+            _liveRun.EndGrace(); // the save it was taken from had given it 3 s for the last pieces
             var translator = hand.Translator;
             SessionManifest? manifest = null;
             try
