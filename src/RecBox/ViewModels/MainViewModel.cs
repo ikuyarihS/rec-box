@@ -162,6 +162,41 @@ public partial class MainViewModel : ObservableObject
     private readonly UpdateService _updates = new();
     private RecordingSession? _session;
     private RecordingSession? _savingSession;
+    /// <summary>What the running save still has to write beside the recording; a shutdown that cannot wait takes it over.</summary>
+    private SaveInHand? _inHand;
+
+    /// <summary>
+    /// The live text, translation and names of a recording being saved. SaveAsync goes on on the UI thread, which a Windows
+    /// shutdown blocks: FinishBeforeExitNow then writes what is here itself.
+    /// </summary>
+    private sealed class SaveInHand
+    {
+        public required RecordingSession Session { get; init; }
+        public Task<LiveRunResult>? Live { get; init; }
+        public LiveTranslator? Translator { get; init; }
+        public string TranslateTo { get; init; } = "";
+        public bool WhisperTranslates { get; init; }
+        public bool TranslationRecorded { get; set; }
+        /// <summary>The live files being written (never written twice at the same time).</summary>
+        public Task? Writing { get; set; }
+        /// <summary>A shutdown writes the rest: the save stops where it is.</summary>
+        public bool TakenOver { get; set; }
+    }
+
+    /// <summary>Live text and translation end now and belong to the save of this recording.</summary>
+    private SaveInHand TakeInHand(RecordingSession session, TimeSpan grace)
+    {
+        var hand = new SaveInHand
+        {
+            Session = session,
+            Live = EndLive(grace),
+            Translator = _translator,
+            TranslateTo = _translate.Current,
+            WhisperTranslates = _translate.WhisperTranslates,
+        };
+        _translator = null;
+        return _inHand = hand;
+    }
     private Task<SessionManifest?>? _saving;
     private readonly TranscriptionQueue _transcripts = new();
     private readonly QuietDetector _micQuiet = new();
@@ -1191,17 +1226,18 @@ public partial class MainViewModel : ObservableObject
     private Task<SessionManifest?> SaveCurrentAsync()
     {
         var session = _session;
-        if (session is null) return Task.FromResult<SessionManifest?>(null);
+        // the recording is written, its live text may still be on the way
+        if (session is null) return _inHand is not null && _saving is not null ? _saving : Task.FromResult<SessionManifest?>(null);
         if (_saving is not null && ReferenceEquals(_savingSession, session)) return _saving;
         _savingSession = session;
         return _saving = SaveAsync(session);
     }
 
     /// <summary>True while a recording or its save is still running, so closing has to wait for it.</summary>
-    public bool HasWorkToFinish => _session is not null || _transcripts.Count > 0;
+    public bool HasWorkToFinish => HasRecordingToSave || _transcripts.Count > 0;
 
     /// <summary>A recording or its save is running: closing saves it first and never asks.</summary>
-    public bool HasRecordingToSave => _session is not null;
+    public bool HasRecordingToSave => _session is not null || _inHand is not null;
 
     /// <summary>A transcript is queued or running: closing asks first (keep running, stop and resume later, cancel).</summary>
     public bool IsTranscriptRunning => _transcripts.Count > 0;
@@ -1245,11 +1281,8 @@ public partial class MainViewModel : ObservableObject
         MicQuietWarning = null;
 
         // live text stops with the recording; it finishes its last chunks while the files are written
-        var live = EndLive(TimeSpan.FromSeconds(3));
-        var translator = _translator;
-        _translator = null;
-        var translateTo = _translate.Current;
-        var whisperTranslates = _translate.WhisperTranslates;
+        var hand = TakeInHand(session, TimeSpan.FromSeconds(3));
+        var (live, translator, translateTo, whisperTranslates) = (hand.Live, hand.Translator, hand.TranslateTo, hand.WhisperTranslates);
         var progress = new Progress<string>(m => HintText = m);
         SessionManifest? manifest = null;
         var coachFinished = false;
@@ -1270,6 +1303,7 @@ public partial class MainViewModel : ObservableObject
                 _session = null;
                 return null;
             }
+            if (hand.TakenOver) return manifest;
             _session = null;
             SetSpeakerNames(manifest);
 
@@ -1278,8 +1312,10 @@ public partial class MainViewModel : ObservableObject
             if (translator is not null)
             {
                 await translator.StopAsync(TimeSpan.FromSeconds(3));
+                if (hand.TakenOver) return manifest;
                 translations = translator.Results;
                 RecordTranslation(session.Directory, manifest, translator, null);
+                hand.TranslationRecorded = true;
             }
 
             LiveRunResult? liveResult = null;
@@ -1287,10 +1323,11 @@ public partial class MainViewModel : ObservableObject
             {
                 Say(nameof(HintText), () => Loc.T("hint_saving_live"));
                 liveResult = await l;
+                if (hand.TakenOver) return manifest;
                 lock (manifest) manifest.Language = LanguageAtStop(liveResult);
                 var r = liveResult;
                 var m = manifest;
-                await Task.Run(() => SaveLiveFiles(session.Directory, m, r, whisperTranslates, translations, translateTo));
+                await (hand.Writing = Task.Run(() => SaveLiveFiles(session.Directory, m, r, whisperTranslates, translations, translateTo)));
                 var n = liveResult.Lines.Count;
                 Say(nameof(LiveStatus), () => Loc.F("live_saved", n));
                 if (liveResult.LanguageDetected is { } d) _liveDetected = d;
@@ -1317,6 +1354,7 @@ public partial class MainViewModel : ObservableObject
         }
         finally
         {
+            if (ReferenceEquals(_inHand, hand)) _inHand = null;
             // a save that failed (or threw after the save) still ends the coach and the translation: their AI tools are
             // killed and the coach notes so far are written beside the recording's parts
             if (!coachFinished)
@@ -1775,7 +1813,7 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public async Task PrepareToExitAsync()
     {
-        var session = _session;
+        var session = _session ?? _inHand?.Session;
         if (session is not null)
         {
             Log.Info(IsRecording ? "closing while recording: saving first" : "closing while saving: waiting for the save");
@@ -1795,27 +1833,37 @@ public partial class MainViewModel : ObservableObject
     {
         // before the save: Windows may end RecBox while it still writes
         MarkTranscriptsInterrupted(null);
-        var session = _session;
+        // a save already started (Stop, or the close Windows overruled) holds the live text and the translation:
+        // the rest of it runs on this thread, which is blocked now and gone after, so it is written here
+        var hand = _inHand;
+        var session = _session ?? hand?.Session;
         if (session is not null)
         {
             _tick.Stop();
             Log.Info("closing and the close cannot wait (shutdown): saving now");
             // live text gets no grace here: the recording's save comes first, the live lines so far are written after it
-            var live = EndLive(TimeSpan.Zero);
-            var translator = _translator;
-            _translator = null;
+            hand ??= TakeInHand(session, TimeSpan.Zero);
+            hand.TakenOver = true;
+            var translator = hand.Translator;
             SessionManifest? manifest = null;
             try
             {
                 manifest = session.StopAndSaveAsync().GetAwaiter().GetResult();
-                SetSpeakerNames(manifest);
-                // the translation call in flight is killed now; the lines translated so far are saved with the live text
-                translator?.Dispose();
-                manifest.Language ??= LanguageAtStop(null);
-                if (live is { } l && l.Wait(TimeSpan.FromSeconds(2)))
+                if (hand.Writing is { } writing) writing.Wait(TimeSpan.FromSeconds(3)); // names, language and live text are in it
+                else
                 {
-                    manifest.Language = LanguageAtStop(l.Result); // the transcript resumes in it
-                    SaveLiveFiles(session.Directory, manifest, l.Result, _translate.WhisperTranslates, translator?.Results, _translate.Current);
+                    SetSpeakerNames(manifest);
+                    // the translation call in flight is killed now; the lines translated so far are saved with the live text
+                    translator?.Dispose();
+                    lock (manifest) manifest.Language = LanguageAtStop(null);
+                    if (translator is not null && !hand.TranslationRecorded) RecordTranslation(session.Directory, manifest, translator, null);
+                    // names and language are kept even when live text never ran or does not end in time
+                    TranscriptionService.SaveManifest(session.Directory, manifest);
+                    if (hand.Live is { } l && l.Wait(TimeSpan.FromSeconds(3)))
+                    {
+                        lock (manifest) manifest.Language = LanguageAtStop(l.Result); // the transcript resumes in it
+                        SaveLiveFiles(session.Directory, manifest, l.Result, hand.WhisperTranslates, translator?.Results, hand.TranslateTo);
+                    }
                 }
             }
             catch (Exception ex)

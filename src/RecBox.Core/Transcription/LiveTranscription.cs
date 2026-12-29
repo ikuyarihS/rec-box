@@ -525,7 +525,7 @@ public sealed class ProcessLiveWorker : ILiveWorker
         catch (Exception ex)
         {
             p.Dispose();
-            throw new LiveWorkerCrashedException(Loc.F("lte_not_started", ex.Message));
+            throw new LiveWorkerCrashedException(Loc.F("lte_not_started", ex.Message), -1); // never ran: not the card's fault
         }
         _p = p;
         _pid = p.Id;

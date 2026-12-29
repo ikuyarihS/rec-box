@@ -92,7 +92,7 @@ public sealed class FinalizeRaceTests : IDisposable
     }
 
     /// <summary>A recorder that never opened a device, with one part file of a tone already on disk.</summary>
-    private static SourceRecorder PartRecorder(SourceKind kind, string dir, Stopwatch clock, int seconds, double hz)
+    internal static SourceRecorder PartRecorder(SourceKind kind, string dir, Stopwatch clock, int seconds, double hz)
     {
         const int rate = 48000;
         const int channels = 2;

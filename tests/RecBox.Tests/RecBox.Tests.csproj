@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <!-- test runner output keeps English resources only (no de/, fr/ ... satellite folders of the test platform) -->
@@ -16,6 +17,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\RecBox.Core\RecBox.Core.csproj" />
+    <ProjectReference Include="..\..\src\RecBox\RecBox.csproj" />
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
   </ItemGroup>
 
 </Project>
