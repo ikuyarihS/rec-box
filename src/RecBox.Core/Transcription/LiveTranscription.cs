@@ -1561,14 +1561,14 @@ public sealed class LiveTranscriber
                 var code = (ex as LiveWorkerCrashedException)?.ExitCode;
                 var outside = WorkerStop.FromOutside(code);
                 // too little memory for the model is no card failure either: the processor needs the same memory
-                if (cfg.Gpu && !outside && code != WorkerExit.NoMemory)
+                if (cfg.Gpu && !outside && code != WorkerExit.NoMemory && !WorkerStop.NeverStarted(code))
                 {
                     _config = cfg with { Gpu = false };
                     ReportGpu(Loc.F("gpu_lt_start_failed", ex.Message));
                     continue; // once more on the processor
                 }
                 RegisterCrash(ex.Message);
-                if (outside) continue; // once more on the same device
+                if (outside || WorkerStop.NeverStarted(code)) continue; // once more on the same device
                 return null;
             }
         }
@@ -1715,7 +1715,7 @@ public sealed class LiveRun
     private static async Task<LiveRunResult> Gather(List<(LiveTranscriber Live, Task<IReadOnlyList<LiveLine>> Lines)> parts)
     {
         var lines = new List<LiveLine>();
-        foreach (var p in parts) lines.AddRange(await p.Lines);
+        foreach (var p in parts) lines.AddRange(await p.Lines.ConfigureAwait(false)); // a shutdown waits for this on the UI thread
         var last = parts[^1].Live;
         var detected = parts.Select(p => p.Live.Language.Detected ?? p.Live.Language.Leading).LastOrDefault(d => d is not null);
         return new LiveRunResult(lines, last.ModelKey, last.Runtime, parts.Sum(p => p.Live.Restarts), parts.Sum(p => p.Live.SkippedSeconds), parts.Count)

@@ -97,6 +97,17 @@ public sealed class GpuCardTests : IDisposable
         Assert.True(ResumedAtStart(dir));
     }
 
+    [Fact]
+    public async Task AWorkerThatNeverStarted_IsTriedOnTheProcessor_AndTheCardIsNotBlamed()
+    {
+        var dir = Session("never-started");
+        var n = 0;
+        var info = await Transcribe(dir, Settings(), new WorkerRunner { Launch = _ => { n++; return Exit(unchecked((int)0xC0000142)); } });
+        Assert.Equal(2, n);
+        Assert.NotEqual(true, info.GpuFailed);
+        Assert.Equal("failed", info.Status);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -399,6 +410,7 @@ public sealed class GpuCardTests : IDisposable
     [InlineData(AccessViolation, GpuTestResult.Failed)]
     [InlineData(EndedByWindows, GpuTestResult.NotTested)]
     [InlineData(WorkerExit.NoMemory, GpuTestResult.NotTested)]
+    [InlineData(unchecked((int)0xC0000142), GpuTestResult.NotTested)]
     public async Task TheTest_CountsOnlyARealFailure(int code, GpuTestResult expected)
     {
         var s = Off();

@@ -32,6 +32,9 @@ public static class WorkerStop
     public static bool FromOutside(int? exitCode) =>
         exitCode is { } c && (c == WorkerExit.ParentGone || (uint)c is 0x40010004 or 0x40010005 or 0xC000013A or 0xC000026B);
 
+    /// <summary>The worker never came to life (-1, or 0xC0000142: Windows could not start it), so it never touched the graphics card.</summary>
+    public static bool NeverStarted(int? exitCode) => exitCode is { } c && (c == -1 || (uint)c == 0xC0000142);
+
     /// <summary>A worker that did not finish was interrupted, not broken.</summary>
     public static bool Interrupted(int? exitCode) => FromOutside(exitCode) || Ending;
 }

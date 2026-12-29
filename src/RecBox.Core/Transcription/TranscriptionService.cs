@@ -569,9 +569,12 @@ public static class TranscriptionService
                 if (gpu && !o.Ok && !o.Interrupted && o.ExitCode != WorkerExit.NoMemory)
                 {
                     Log.Warn($"session {manifest.Id}: GPU attempt failed ({o.Reason}); retrying once on the CPU");
-                    info.GpuFailed = true;
-                    info.RuntimeNote = Loc.F("gpu_tx_failed", o.Reason);
-                    progress?.Report(Loc.T("tx_gpu_failed"));
+                    if (!WorkerStop.NeverStarted(o.ExitCode))
+                    {
+                        info.GpuFailed = true;
+                        info.RuntimeNote = Loc.F("gpu_tx_failed", o.Reason);
+                        progress?.Report(Loc.T("tx_gpu_failed"));
+                    }
                     gpu = false;
                     o = await runner.RunAsync(make(false), prog, ct);
                 }

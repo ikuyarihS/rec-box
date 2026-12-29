@@ -92,13 +92,28 @@ public static class GpuCard
         && !(s.GpuDisabledAt is { } at && s.GpuFailures?.Contains(at) == true)
         && s.Speeds.TryGetValue($"gpu:{model}", out var gpu) && s.Speeds.TryGetValue($"cpu:{model}", out var cpu) && gpu < cpu;
 
+    private const string TestFolder = "recbox-gpu-test-";
+
+    /// <summary>The made-up clip of a test that RecBox closed on. One that is still in use stays.</summary>
+    public static void ClearOldTests()
+    {
+        try
+        {
+            foreach (var old in Directory.GetDirectories(Path.GetTempPath(), TestFolder + "*"))
+                if (DateTime.UtcNow - Directory.GetCreationTimeUtc(old) > TimeSpan.FromMinutes(10))
+                    try { Directory.Delete(old, true); } catch { }
+        }
+        catch (Exception ex) { Log.Info($"old graphics card tests not cleared: {ex.Message}"); }
+    }
+
     /// <summary>
     /// Decodes a short clip on the graphics card in the same worker process as a transcript, so a crash ends only that
     /// process. Never throws.
     /// </summary>
     public static async Task<GpuTest> TestAsync(AppSettings settings, HardwareProfile hw, WorkerRunner? runner = null, CancellationToken ct = default, TimeSpan? timeout = null)
     {
-        var dir = Path.Combine(Path.GetTempPath(), $"recbox-gpu-test-{Guid.NewGuid():N}");
+        ClearOldTests();
+        var dir = Path.Combine(Path.GetTempPath(), $"{TestFolder}{Guid.NewGuid():N}");
         try
         {
             var s = settings.Clone();
@@ -141,7 +156,7 @@ public static class GpuCard
                     ? new GpuTest(GpuTestResult.Works, null, model.Key, ClipSeconds / Math.Max(0.001, sw.Elapsed.TotalSeconds))
                     : new GpuTest(GpuTestResult.Failed, Loc.F("gpu_tx_unavailable", o.Result.Runtime ?? "?"), model.Key);
             // interrupted, no memory, or a worker that never started (-1): nothing learned about the card
-            return o.Interrupted || o.ExitCode == WorkerExit.NoMemory || o.ExitCode == -1
+            return o.Interrupted || o.ExitCode == WorkerExit.NoMemory || WorkerStop.NeverStarted(o.ExitCode)
                 ? new GpuTest(GpuTestResult.NotTested, o.Reason, model.Key)
                 : new GpuTest(GpuTestResult.Failed, Loc.F("gpu_tx_failed", o.Reason), model.Key);
         }

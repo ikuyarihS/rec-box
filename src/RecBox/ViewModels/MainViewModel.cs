@@ -493,7 +493,11 @@ public partial class MainViewModel : ObservableObject
     partial void OnUseGpuChanged(bool value)
     {
         if (!_loading) Log.Info($"use graphics card for transcription: {value}{(_cardByRecBox ? " (set by RecBox)" : "")}");
-        if (!_cardByRecBox) Persist(s => GpuCard.SetByHand(s, value));
+        if (!_cardByRecBox)
+        {
+            Persist(s => GpuCard.SetByHand(s, value));
+            _cardTestStop?.Cancel(); // chosen: transcripts wait for no test any more
+        }
         ShowGpuNote();
         UpdateModelStatus(); // the Auto pick and its reason depend on the graphics card setting
         if (_loading) return;
@@ -506,6 +510,7 @@ public partial class MainViewModel : ObservableObject
     /// <summary>True while RecBox itself moves the switch (a failure, a test that worked): not the user's choice.</summary>
     private bool _cardByRecBox;
     private Task? _cardTest;
+    private CancellationTokenSource? _cardTestStop;
 
     /// <summary>Moves the switch for a change GpuCard already wrote to the settings.</summary>
     private void SetCardByRecBox(bool on)
@@ -524,16 +529,19 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     public void TestCardAtStart()
     {
-        if (GpuCard.ShouldTest(_settings, DateTime.UtcNow)) _cardTest = TestCardAsync();
+        _ = Task.Run(GpuCard.ClearOldTests);
+        if (!GpuCard.ShouldTest(_settings, DateTime.UtcNow)) return;
+        _cardTestStop = new CancellationTokenSource();
+        _cardTest = TestCardAsync(_cardTestStop.Token);
     }
 
-    private async Task TestCardAsync()
+    private async Task TestCardAsync(CancellationToken stop)
     {
         try
         {
             var before = (_settings.GpuDisabledReason, _settings.GpuDisabledAt);
             var settings = _settings.Clone();
-            var test = await Task.Run(() => GpuCard.TestAsync(settings, HardwareProbe.Measure()));
+            var test = await Task.Run(() => GpuCard.TestAsync(settings, HardwareProbe.Measure(), ct: stop));
             if (!GpuCard.TurnedOffByRecBox(_settings) || before != (_settings.GpuDisabledReason, _settings.GpuDisabledAt))
             {
                 Log.Info("graphics card test: the switch was set by hand meanwhile, that stays");
@@ -1330,14 +1338,15 @@ public partial class MainViewModel : ObservableObject
     /// </summary>
     private async Task TranscribeAsync(string dir, SessionManifest manifest, AppSettings settings, string? language)
     {
-        // the card as it is now, not when this was queued: it may have failed, or passed its test, since
-        if (_cardTest is { IsCompleted: false } cardTest) await cardTest;
-        settings.UseGpu = _settings.UseGpu;
         if (LastSessionDir == dir) Say(nameof(TranscriptText), () => Loc.T("tx_background"));
         using var cts = new CancellationTokenSource();
         _transcriptCts = cts;
         IsTranscribing = true;
         Say(nameof(TranscribeProgress), () => Loc.F("tx_transcribing_dir", Path.GetFileName(dir)));
+        // the card as it is now, not when this was queued: it may have failed, or passed its test, since. Cancel ends the wait.
+        if (_cardTest is { IsCompleted: false } cardTest)
+            try { await cardTest.WaitAsync(cts.Token); } catch (OperationCanceledException) { }
+        settings.UseGpu = _settings.UseGpu;
         var progress = new Progress<string>(m =>
         {
             TranscribeProgress = m;
@@ -1802,8 +1811,12 @@ public partial class MainViewModel : ObservableObject
                 SetSpeakerNames(manifest);
                 // the translation call in flight is killed now; the lines translated so far are saved with the live text
                 translator?.Dispose();
+                manifest.Language ??= LanguageAtStop(null);
                 if (live is { } l && l.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    manifest.Language = LanguageAtStop(l.Result); // the transcript resumes in it
                     SaveLiveFiles(session.Directory, manifest, l.Result, _translate.WhisperTranslates, translator?.Results, _translate.Current);
+                }
             }
             catch (Exception ex)
             {
@@ -2265,6 +2278,7 @@ public partial class MainViewModel : ObservableObject
         }
         Log.Info($"transcribe again: {Path.GetFileName(dir)}");
         if (LastSessionDir != dir) ShowLast(dir, m);
+        if (_transcripts.Pending.Contains(dir, StringComparer.OrdinalIgnoreCase)) return; // its line says that it waits or runs
         QueueTranscript(dir, m, m.Language?.Used);
     }
 
