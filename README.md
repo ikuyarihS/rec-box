@@ -508,12 +508,13 @@ Set the environment variable `RECBOX_HOME` to keep settings, models, logs and re
 
 ## Changelog
 
-- Unreleased: A Windows restart no longer turns the graphics card off. A speech worker that Windows or a closing RecBox
+- 1.3.9: A Windows restart no longer turns the graphics card off. A speech worker that Windows or a closing RecBox
   ends is "interrupted": no retry on the processor, and the transcript resumes at the next start (also one that 1.3.8
   marked `failed` for this reason). After a real failure the card is tested with a short clip at the next start and used
   again when it works; only 3 failures within 14 days keep it off. This also covers a card an older version turned off;
   a switch you turned off yourself stays off. The main page says when live text runs on the processor while a graphics
-  card that fits is turned off, with one button to turn it on during the recording.
+  card that fits is turned off, with one button to turn it on during the recording. When Windows shuts down during a recording,
+  the live text, its translation, the speaker names and the language are saved with the sound.
 - 1.3.8: Smaller recordings. The full-quality tracks are mono and saved as Opus at 64 kbps, 48 kHz (`mic.opus`,
   `speaker.opus`, `mixed.opus`) instead of 48 kHz stereo 16-bit WAV: on a 39-minute meeting a recording folder went
   from 2419 to 85 MB per hour once the transcript is done (96 % less), each full track from 691 to about 28 MB per
